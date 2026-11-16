@@ -134,6 +134,88 @@ assert_eq "JSON totalUnhandledPods is 12" \
 assert_eq "JSON caVisibilityReason is no.scale.up.in.backoff" \
   "$(echo "$MONITOR_JSON_OUT" | jq -r '.workloadImpact.caVisibilityReason')" "no.scale.up.in.backoff"
 
+assert_eq "JSON Priority 0 appliedSeconds is 1200 (20m)" \
+  "$(echo "$MONITOR_JSON_OUT" | jq -r '.priorityDetails.suspendedRules[0].appliedSeconds')" "1200"
+
+assert_eq "JSON Priority 1 appliedSeconds is 600 (10m)" \
+  "$(echo "$MONITOR_JSON_OUT" | jq -r '.priorityDetails.suspendedRules[1].appliedSeconds')" "600"
+
+assert_eq "JSON Priority 0 timerMode is fixed_until" \
+  "$(echo "$MONITOR_JSON_OUT" | jq -r '.priorityDetails.suspendedRules[0].timerMode')" "fixed_until"
+
+assert_contains "Text report prints Priority 0 applied backoff timer" "$MONITOR_TEXT_OUT" "applied=20m (1200s)"
+
+# ------------------------------------------------------------------------------
+# Test Suite 4b: monitor-hard-stockouts.sh (Live Future Remaining Countdown & CapacityConstrained)
+# ------------------------------------------------------------------------------
+echo ""
+echo "Suite 4b: monitor-hard-stockouts.sh --mock (Future Countdown & CapacityConstrained No-Timer)"
+TMP_MOCK_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_MOCK_DIR"' EXIT
+NOW_EPOCH=$(date -u +%s)
+START_ISO=$(date -u -d "@$((NOW_EPOCH - 120))" +"%Y-%m-%dT%H:%M:%SZ")
+UNTIL_UTC=$(date -u -d "@$((NOW_EPOCH + 180))" +"%Y-%m-%d %H:%M:%S UTC")
+cat > "$TMP_MOCK_DIR/computeclass.json" <<EOF_MOCK
+{
+  "apiVersion": "cloud.google.com/v1",
+  "kind": "ComputeClass",
+  "metadata": { "name": "countdown-profile" },
+  "spec": {
+    "priorities": [ { "machineFamily": "c4" }, { "machineFamily": "n4" } ],
+    "whenUnsatisfiable": "DoNotScaleUp"
+  },
+  "status": {
+    "priorityStatuses": [
+      {
+        "identifier": "0",
+        "conditions": [
+          {
+            "type": "ProvisioningSuspended",
+            "status": "True",
+            "lastTransitionTime": "$START_ISO",
+            "reason": "OutOfResources",
+            "message": "NodeProvisioning associated with this priority failed due to the OutOfResources error. Backing off the priority until $UNTIL_UTC. Cloud provider error: ZONE_RESOURCE_POOL_EXHAUSTED."
+          }
+        ]
+      },
+      {
+        "identifier": "1",
+        "conditions": [
+          {
+            "type": "ProvisioningSuspended",
+            "status": "True",
+            "lastTransitionTime": "$START_ISO",
+            "reason": "CapacityConstrained",
+            "message": "No matching configuration is available (0/3 available) due to active capacity cooldowns across requested zones."
+          }
+        ]
+      }
+    ]
+  }
+}
+EOF_MOCK
+echo "[]" > "$TMP_MOCK_DIR/visibility-logs.json"
+echo '{"items":[]}' > "$TMP_MOCK_DIR/pod-events.json"
+
+COUNTDOWN_TEXT_OUT=$("$MONITOR_SCRIPT" --mock "$TMP_MOCK_DIR")
+COUNTDOWN_JSON_OUT=$("$MONITOR_SCRIPT" --mock "$TMP_MOCK_DIR" --json)
+
+assert_eq "Future countdown Priority 0 appliedSeconds is 300 (5m)" \
+  "$(echo "$COUNTDOWN_JSON_OUT" | jq -r '.priorityDetails.suspendedRules[0].appliedSeconds')" "300"
+
+REM_SECS=$(echo "$COUNTDOWN_JSON_OUT" | jq -r '.priorityDetails.suspendedRules[0].remainingSeconds')
+assert_eq "Future countdown Priority 0 remainingSeconds in (150..180]" \
+  "$(if [[ "$REM_SECS" -gt 150 && "$REM_SECS" -le 180 ]]; then echo "true"; else echo "false ($REM_SECS)"; fi)" "true"
+
+assert_eq "CapacityConstrained Priority 1 timerMode is dynamic_poll" \
+  "$(echo "$COUNTDOWN_JSON_OUT" | jq -r '.priorityDetails.suspendedRules[1].timerMode')" "dynamic_poll"
+
+assert_eq "CapacityConstrained Priority 1 until is null" \
+  "$(echo "$COUNTDOWN_JSON_OUT" | jq -r '.priorityDetails.suspendedRules[1].until')" "null"
+
+assert_contains "CapacityConstrained text report notes 10-20s re-poll" \
+  "$COUNTDOWN_TEXT_OUT" "No fixed timer (re-polled every 10-20s)"
+
 # ------------------------------------------------------------------------------
 # Test Suite 5: monitor-hard-stockouts.sh (Healthy/Partial Scenario)
 # ------------------------------------------------------------------------------

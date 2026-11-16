@@ -89,9 +89,9 @@ When GCE encounters capacity constraints, quota exhaustion, or stockouts, GKE se
 
 | Condition type | Severity | Scope | Meaning and autoscaler behavior |
 |---|---|---|---|
-| `ProvisioningSuspended` | High | Entire priority tier | The priority tier is completely backed off across all configured zones. The autoscaler will not attempt to scale up this rule until the backoff timer expires. Message format: `NodeProvisioning associated with this priority failed due to the <Reason> error. Backing off the priority until YYYY-MM-DD HH:MM:SS UTC.` |
-| `ProvisioningConstrained` | High / Medium | Zonal / NodePool | Node pools associated with this priority failed scale-up in specific zones and entered backoff cooldown. Message format: `NodeProvisioning of the node pools associated with this priority failed due to the <Reason> error. In backoff until YYYY-MM-DD HH:MM:SS UTC.` |
-| `NodeProvisioningInProgress` | Informational | Priority tier | The autoscaler has requested new instances from GCE for this priority tier (`reason: PodPending`, message includes `{NodePool: <pool>, MachineType: <type>, Zones: <zone>}`). Cleared automatically once nodes join as Ready. |
+| `ProvisioningSuspended` | High | Entire priority tier | The priority tier is unavailable across all configured zones (`reason` values include `OutOfResources`, `QuotaExceeded`, `IpSpaceExhausted`, `ReservationCapacityExceeded`, `InvalidReservation`, `CapacityConstrained`). For reactive failures, the cluster autoscaler backs off the tier until the UTC timestamp in `message`: `NodeProvisioning associated with this priority failed due to the <Reason> error. Backing off the priority until YYYY-MM-DD HH:MM:SS UTC.` For proactive synchronous capacity filtering (`reason: CapacityConstrained`), `message` reports `No matching configuration is available (0/N available) due to active capacity cooldowns across requested zones.` with **no `until` timestamp** because Compute Engine availability is re-polled every 10–20 seconds rather than governed by a fixed local timer. |
+| `ProvisioningConstrained` | High / Medium | Zonal / node pool | A subset of node pools or hardware configurations for this priority is unavailable while healthy zones or shapes remain active (`reason` values mirror `ProvisioningSuspended`). For reactive failures, `message` reports `NodeProvisioning of the node pools associated with this priority failed due to the <Reason> error. In backoff until YYYY-MM-DD HH:MM:SS UTC.` (if multiple zones or node pools in the priority are in backoff simultaneously, `until` reflects the **latest** expiration timestamp across them). For `reason: CapacityConstrained`, `message` reports `A subset (M/N) of configurations are excluded due to active capacity cooldowns across requested zones.` with no fixed `until` timestamp. |
+| `NodeProvisioningInProgress` | Informational | Priority tier | The cluster autoscaler has requested new instances from Compute Engine for this priority tier (`reason` values: `PodPending`, `ActiveMigration`, `MinimumCapacity`, `CapacityBuffer`, `ProvisioningRequest`, `CapacityRequest`, `NodePoolMinSize`; message includes `{NodePool: <pool>, MachineType: <type>, Zones: <zone>}`). Cleared automatically once nodes join as Ready. |
 | `MinCapacityProvisioning` | Informational | Priority tier | Proactive `minimumCapacity.targetNodeCount` node provisioning has started (`reason: ProvisioningStarted`). |
 | `MinCapacityProvisioned` | Informational | Priority tier | Tracks proactive `minimumCapacity.targetNodeCount` fulfillment (`status: "False", reason: ProvisioningInProgress` during scale-up; `status: "True", reason: ProvisioningComplete` once floor is satisfied). |
 | `RuleMisconfigured` | High | Priority tier | The priority configuration contains contradictory or unsupported parameters (such as invalid sysctls, missing accelerator drivers, or a machine type unavailable in the auto-provisioned zones). |
@@ -114,16 +114,27 @@ kubectl get computeclass observability-class -o json | jq -r '
 '
 ```
 
-### Viewing active backoff timers
+### Viewing active backoff timers and remaining cooldown duration
 
-To check if any priority tier is currently suspended or constrained due to stockouts or quota limits:
+Each reactive backoff condition records when the cooldown started in `lastTransitionTime` and when it expires in `until YYYY-MM-DD HH:MM:SS UTC` (reflecting the longest active timer across the 5-minute priority rule cooldown, cumulative prolongation across sequentially failing rules, and exponential `5m -> 10m -> 20m -> 30m` Compute Engine MIG, resource, subnet IP, and reservation backoffs).
+
+To calculate both total applied backoff (`until - lastTransitionTime`) and live remaining time (`until - now`) per priority rule:
 
 ```bash
 kubectl get computeclass observability-class -o json | jq -r '
-  .status.priorityStatuses[] as $p |
+  now as $now |
+  .status.priorityStatuses[]? as $p |
   $p.conditions[]? |
   select((.type == "ProvisioningSuspended" or .type == "ProvisioningConstrained") and .status == "True") |
-  "Priority \($p.identifier) [\(.type)]: \(.message)"
+  (.lastTransitionTime | fromdateiso8601) as $start |
+  (([.message | capture("until (?<u_ts>[0-9-]+ [0-9:]+) UTC").u_ts + "Z" | sub(" "; "T") | fromdateiso8601] | first) // null) as $until |
+  if $until != null then
+    (($until - $now) | if . < 0 then 0 else (. | floor) end) as $rem_s |
+    (($until - $start) | floor) as $total_s |
+    "Priority \($p.identifier) [\(.type) / \(.reason)]: applied=\($total_s / 60 | floor)m, remaining=\($rem_s / 60 | floor)m\($rem_s % 60)s (started=\(.lastTransitionTime), until=\($until | todateiso8601))"
+  else
+    "Priority \($p.identifier) [\(.type) / \(.reason)]: no fixed timer — re-evaluated every 10-20s (started=\(.lastTransitionTime))"
+  end
 '
 ```
 
@@ -298,10 +309,10 @@ The `metric.labels.reason` label reports 15 official failure codes:
 
 ### Historical status inspection via Cloud Audit Logs
 
-Because `kubectl get computeclass` only reflects current state and Kubernetes Pod events expire after 60 minutes, inspect historical status transitions and deleted node annotations across clusters in Cloud Audit Logs:
+Because `kubectl get computeclass` reflects only current live state (conditions clear automatically once `until` passes), Kubernetes Pod events expire after 60 minutes, and `container.googleapis.com/cluster-autoscaler-visibility` logs emit only `no.scale.up.in.backoff` / `mig.in.backoff` **without** priority indices or backoff expiration timestamps, use Cloud Audit Logs (`cloudaudit.googleapis.com/activity`, Admin Activity logs enabled by default) to reconstruct historical backoff durations across clusters:
 
 ```text
-# 1. Inspect historical priority suspension & resourceInfo snapshots
+# 1. Inspect historical priority suspension & resourceInfo snapshots (flushed every ~30s)
 resource.type="k8s_cluster"
 protoPayload.resourceName:"cloud.google.com/v1/computeclasses/COMPUTECLASS_NAME"
 protoPayload.methodName:"com.google.cloud.v1.computeclasses.status"
@@ -311,7 +322,52 @@ resource.type="k8s_cluster"
 protoPayload.methodName=("io.k8s.core.v1.nodes.patch" OR "io.k8s.core.v1.nodes.update")
 protoPayload.resourceName:"nodes/NODE_NAME"
 ```
-Expand `protoPayload.request.status` in `computeclasses.status` logs to examine historical `priorityStatuses[].conditions`, `resourceInfo` (`targetCount > currentCount` for scale-up vs. `< currentCount` for scale-down), and `scalingEventsHistory` (`provisionedNodesCount` vs. `consolidatedNodesCount`). For the node annotation, inspect `protoPayload.request.metadata.annotations["ccc_priority_index"]` — but note it is **not** present on `nodes.create`. GKE writes the annotation roughly a minute *after* the node object is created, as a separate patch, so the create entry shows the node without it. Filter on `nodes.patch`/`nodes.update` as above. Because both a patch and an update can carry the same annotation write, count nodes by `protoPayload.resourceName` rather than by entry if you are tallying provisions.
+Expand `protoPayload.request.status` in `computeclasses.status` logs to examine historical `priorityStatuses[].conditions`, `resourceInfo` (`targetCount > currentCount` for scale-up vs. `< currentCount` for scale-down), and `scalingEventsHistory` (`provisionedNodesCount` vs. `consolidatedNodesCount`). For priorities using Dynamic Workload Scheduler (`flexStart: true`), where requests can queue for up to 15 minutes before failing and entering backoff, compare `NodeProvisioningInProgress.lastTransitionTime` against the subsequent `ProvisioningSuspended` or `ProvisioningConstrained` `lastTransitionTime` in `computeclasses.status` entries to separate pre-backoff queue latency from post-failure cooldown time.
+
+To compute applied and remaining backoff durations per priority across an incident window in **Log Analytics**, run:
+
+```sql
+SELECT
+  timestamp AS log_time,
+  protoPayload.resourceName,
+  JSON_VALUE(priority, '$.identifier') AS priority_id,
+  JSON_VALUE(cond, '$.type') AS condition_type,
+  JSON_VALUE(cond, '$.reason') AS reason,
+  TIMESTAMP(JSON_VALUE(cond, '$.lastTransitionTime')) AS backoff_started_at,
+  SAFE.PARSE_TIMESTAMP(
+    '%Y-%m-%d %H:%M:%S %Z',
+    REGEXP_EXTRACT(JSON_VALUE(cond, '$.message'), r'until ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC)')
+  ) AS backoff_until,
+  TIMESTAMP_DIFF(
+    SAFE.PARSE_TIMESTAMP(
+      '%Y-%m-%d %H:%M:%S %Z',
+      REGEXP_EXTRACT(JSON_VALUE(cond, '$.message'), r'until ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC)')
+    ),
+    TIMESTAMP(JSON_VALUE(cond, '$.lastTransitionTime')),
+    MINUTE
+  ) AS applied_backoff_mins,
+  TIMESTAMP_DIFF(
+    SAFE.PARSE_TIMESTAMP(
+      '%Y-%m-%d %H:%M:%S %Z',
+      REGEXP_EXTRACT(JSON_VALUE(cond, '$.message'), r'until ([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC)')
+    ),
+    timestamp,
+    SECOND
+  ) AS remaining_at_log_time_secs,
+  JSON_VALUE(cond, '$.message') AS backoff_message
+FROM
+  `PROJECT_ID.global._Default._AllLogs`,
+  UNNEST(JSON_QUERY_ARRAY(protoPayload.request.status, '$.priorityStatuses')) AS priority,
+  UNNEST(JSON_QUERY_ARRAY(priority, '$.conditions')) AS cond
+WHERE
+  resource.type = "k8s_cluster"
+  AND protoPayload.methodName = "com.google.cloud.v1.computeclasses.status"
+  AND JSON_VALUE(cond, '$.type') IN ("ProvisioningSuspended", "ProvisioningConstrained")
+  AND JSON_VALUE(cond, '$.status') = "True"
+ORDER BY timestamp DESC;
+```
+
+For the node annotation, inspect `protoPayload.request.metadata.annotations["ccc_priority_index"]` — but note it is **not** present on `nodes.create`. GKE writes the annotation roughly a minute *after* the node object is created, as a separate patch, so the create entry shows the node without it. Filter on `nodes.patch`/`nodes.update` as above. Because both a patch and an update can carry the same annotation write, count nodes by `protoPayload.resourceName` rather than by entry if you are tallying provisions.
 
 Run the automated diagnostic script to inspect your ComputeClass in real time:
 
