@@ -17,8 +17,9 @@ your YAML that goes stale as prices and availability change.
 
 - `priorityScore` is an integer `1-1000`; **higher = more preferred**.
 - Rules that share a score form one **tier** and are evaluated **together**.
-  Within a tier, GKE breaks the tie by **lowest unit cost** — it provisions the
-  cheapest family in that tier that also has capacity right now.
+  Within a tier, GKE breaks the tie by **lowest unit cost** via the autoscaler
+  expander (with random tie-breaking when costs are equal — not round-robin),
+  provisioning the cheapest family in that tier that has capacity right now.
 - A **maximum of 3 rules** may share the same score.
 - **All-or-nothing:** if any rule sets `priorityScore`, every rule must.
 

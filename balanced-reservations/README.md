@@ -7,7 +7,7 @@ ComputeClass.
 
 > **Requires GKE 1.34.1-gke.2541000+** for `location.locationPolicy`, which this
 > class uses. (The `AnyThenFail` reservation affinity discussed below is a separate,
-> optional path that needs 1.36.0+.)
+> optional path that needs GKE `1.36.0-gke.3204000+`.)
 
 > **Pinned to `us-central1` — edit before applying.** The zones here are
 > load-bearing (a zonal reservation and a zonal PV must share a zone with their
@@ -27,9 +27,11 @@ different places:
 | **Workload / pod** | Pods across zones | Pod / Deployment | `topologySpreadConstraints` |
 
 - `locationPolicy: BALANCED` makes the autoscaler spread **node** scale-up
-  roughly evenly across zones. It's **best-effort**: if one zone is short on
-  capacity, GKE still scales the others. (`ANY` instead packs one zone.)
-- BALANCED does **not** guarantee even **pod** placement. The scheduler can
+  roughly evenly across zones **within a single multi-zone node pool**. It's
+  **best-effort**: if one zone is short on capacity, GKE still scales the
+  others. (`ANY` instead packs one zone.) It does **not** balance across
+  separate single-zone node pools.
+- `BALANCED` does **not** guarantee even **pod** placement. The scheduler can
   still pile pods onto whichever nodes exist first. To pin pods 3/3/3 you need
   `topologySpreadConstraints` on the **Pod**, not the ComputeClass.
 
@@ -76,29 +78,41 @@ priorities:
 ```
 
 Priorities are evaluated **sequentially**, so this exhausts zone-a before it
-ever tries b or c. Instead use **one priority per machine size** that names all
-three zonal reservations together, and let `BALANCED` spread the scale-up:
+ever tries b or c. Instead use **one priority per machine size**. How
+`locationPolicy: BALANCED` behaves depends on whether your zonal reservations
+share a name:
 
-```yaml
-priorities:
-- machineType: n4-standard-32
-  location: { locationPolicy: BALANCED }
-  reservations:
-    affinity: Specific
-    specific:
-    - name: <RESERVATION-32-ZONE-A>
-      zones: ['us-central1-a']
-    - name: <RESERVATION-32-ZONE-B>
-      zones: ['us-central1-b']
-    - name: <RESERVATION-32-ZONE-C>
-      zones: ['us-central1-c']
-```
+- **One multi-zone node pool (`BALANCED` spreads nodes across zones):** either
+  use `reservations.affinity: AnyThenFail` + `location.zones` (GKE
+  `1.36.0-gke.3204000+`), **or** create GCE specific reservations with the
+  **exact same name and identical machine properties** in every zone and list
+  them in a **single** `reservations.specific[]` entry:
+
+  ```yaml
+  priorities:
+  - machineType: n4-standard-32
+    location: { locationPolicy: BALANCED }
+    reservations:
+      affinity: Specific
+      specific:
+      - name: <SHARED-RESERVATION-32>
+        zones: ['us-central1-a', 'us-central1-b', 'us-central1-c']
+  ```
+
+- **Differently named reservations per zone (separate single-zone pools):**
+  putting three separate `reservations.specific[]` entries in one priority
+  avoids sequential zone-a-first draining, **but** node pool auto-creation
+  creates a separate single-zone node pool per `specific[]` entry. Because
+  `locationPolicy: BALANCED` only balances MIGs within the *same* node pool, it
+  does **not** guarantee even spread across those separate pools — pair with
+  pod `topologySpreadConstraints` (`balanced-deploy.yaml`) to enforce even
+  zonal spread.
 
 ## Why `Specific` or `AnyThenFail`, and not `AnyBestEffort`
 
-- **`AnyThenFail` (GKE 1.36.0+)**: This is the newest and **recommended** approach if your cluster is up to date. It auto-consumes reservations in the `location.zones` without needing specific names. Critically, if reservations are full, it **fails the request at the GCE layer rather than falling back to On-Demand**, allowing the ComputeClass to correctly evaluate the next fallback priority.
-- **`Specific`**: Consumes only the named reservations. If they're exhausted, ComputeClass falls through to the next priority. Use this if you are on an older GKE version or strictly need to target specific named reservations.
-- **`AnyBestEffort`** (and `Automatic`): These consume standard On-Demand capacity at the GCE layer before allowing ComputeClass to evaluate lower priorities. This means a Spot or cheaper fallback you defined won't fire unless On-Demand is also completely exhausted. Avoid these when you want to strictly control fallbacks.
+- **`AnyThenFail` (GKE `1.36.0-gke.3204000+`)**: Recommended if your cluster is up to date and you use open reservations. It auto-consumes matching reservations across `location.zones` in a single multi-zone node pool without hardcoding reservation names. Critically, if reservations are full, it **fails the request at the GCE layer rather than falling back to On-Demand**, allowing the ComputeClass to evaluate the next fallback priority.
+- **`Specific`**: Consumes only the named reservations. If they're exhausted, ComputeClass falls through to the next priority. Use this on older GKE versions or when targeting specific reservations. Give the reservation the same name and shape in every zone if you want one multi-zone node pool.
+- **`AnyBestEffort`**: Consumes standard On-Demand capacity at the GCE layer before allowing ComputeClass to evaluate lower priorities. This means a Spot or cheaper fallback you defined won't fire unless On-Demand is also completely exhausted. Avoid it when you want strict fallback control.
 
 ## Requirements
 

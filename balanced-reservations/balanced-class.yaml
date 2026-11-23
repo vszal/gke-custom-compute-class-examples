@@ -1,13 +1,14 @@
-# ComputeClass: BALANCED node scale-up across separate ZONAL reservations.
+# ComputeClass: multi-zone scale-up across zonal GCE reservations.
 #
 # "Balanced" has TWO independent layers — this file is only the FIRST:
 #   1. INFRASTRUCTURE / NODE layer (here): locationPolicy: BALANCED tells the
-#      autoscaler to spread NODE scale-up roughly evenly across zones
-#      (best-effort — it still scales a zone short on capacity; `ANY` would
-#      instead pack a single zone for utilization).
+#      autoscaler to spread NODE scale-up roughly evenly across zones WITHIN A
+#      SINGLE MULTI-ZONE NODE POOL (best-effort — it still scales if a zone is
+#      short; `ANY` packs one zone). It does NOT balance across separate
+#      single-zone node pools.
 #   2. WORKLOAD / POD layer (in balanced-deploy.yaml): BALANCED does NOT
 #      guarantee even POD placement. That needs pod topologySpreadConstraints.
-# Pick the layer(s) you actually want; for true HA you usually want both.
+# Pick the layer(s) you want; for true HA across zonal reservations you need both.
 #
 # SCHEMA TRAP: location.zones CANNOT be combined with reservations.affinity:
 # Specific (GKE error: "location config with specific reservations enabled").
@@ -21,35 +22,40 @@ spec:
   nodePoolAutoCreation:
     enabled: true
   priorities:
-  # --- Priority 1: preferred shape, balanced across 3 zonal reservations ---
-  # ONE priority per machine SIZE that names ALL THREE zonal reservations.
-  # Do NOT split this into one priority per zone: priorities are evaluated
-  # sequentially, so per-zone priorities would drain zone-a before touching b/c.
+  # --- OPTION 1A (GKE 1.36.0-gke.3204000+, OPEN RESERVATIONS — 1 MULTI-ZONE POOL) ---
+  # No hardcoded reservation names; NAP creates ONE multi-zone node pool so
+  # locationPolicy: BALANCED balances nodes across all 3 zones:
+  # - machineType: n4-standard-32
+  #   spot: false
+  #   location:
+  #     locationPolicy: BALANCED
+  #     zones: ['us-central1-a', 'us-central1-b', 'us-central1-c']
+  #   reservations:
+  #     affinity: AnyThenFail
+
+  # --- Priority 1 (OPTION 1B: SAME-NAMED SPECIFIC RESERVATIONS — 1 MULTI-ZONE POOL) ---
+  # Create a GCE specific reservation with the EXACT SAME NAME and identical
+  # machine properties in every zone, then list all zones in ONE specific[]
+  # entry. NAP aggregates them into ONE multi-zone node pool so
+  # locationPolicy: BALANCED balances node scale-up across all 3 zones.
+  # Do NOT split zones into sequential unscored priorities (zone-a drains first).
   - machineType: n4-standard-32   # IMPORTANT: Align machineType with your existing committed use discounts/Reservations (n4-standard-32 = 32 vCPU / 128 GB)
     spot: false
-    # --- ALTERNATIVE FOR GKE 1.36.0+ (SIMPLER) ---
-    # If running GKE 1.36.0-gke.3204000+, you can avoid hardcoding reservation names.
-    # Use locationPolicy: BALANCED with location.zones, and AnyThenFail affinity:
-    #
-    # location:
-    #   locationPolicy: BALANCED
-    #   zones: ['us-central1-a', 'us-central1-b', 'us-central1-c']
-    # reservations:
-    #   affinity: AnyThenFail
-    # ---------------------------------------------
     location:
-      locationPolicy: BALANCED      # even NODE spread; NO zones here (they come from the reservations below)
+      locationPolicy: BALANCED      # balances nodes across zones in this multi-zone pool; NO location.zones here
     reservations:
-      affinity: Specific            # Or AnyThenFail (GKE 1.36+). NEVER AnyBestEffort — it consumes On-Demand capacity before evaluating lower priorities
+      affinity: Specific            # Or AnyThenFail (GKE 1.36.0-gke.3204000+). NEVER AnyBestEffort — it consumes On-Demand capacity before evaluating lower priorities
       specific:
-      - name: <RESERVATION-32-ZONE-A>   # <-- replace with your reservation name in us-central1-a
-        zones: ['us-central1-a']
-      - name: <RESERVATION-32-ZONE-B>   # <-- replace with your reservation name in us-central1-b
-        zones: ['us-central1-b']
-      - name: <RESERVATION-32-ZONE-C>   # <-- replace with your reservation name in us-central1-c
-        zones: ['us-central1-c']
+      - name: <SHARED-RESERVATION-32>   # <-- same reservation name created in each of the 3 zones
+        zones: ['us-central1-a', 'us-central1-b', 'us-central1-c']
 
-  # --- Priority 2: smaller fallback shape, same balanced 3-zone pattern ---
+  # --- Priority 2 (OPTION 2: DIFFERENTLY NAMED ZONAL RESERVATIONS — 3 SINGLE-ZONE POOLS) ---
+  # If existing zonal reservations already have distinct names per zone, list
+  # them as separate specific[] entries inside ONE priority (avoids sequential
+  # zone-a-first draining).
+  # IMPORTANT: NAP creates a separate single-zone node pool per specific[]
+  # entry, so locationPolicy: BALANCED does NOT balance across them — pair with
+  # pod topologySpreadConstraints (in balanced-deploy.yaml) for even zonal spread.
   - machineType: n4-standard-16   # n4-standard-16 = 16 vCPU / 64 GB
     spot: false
     location:

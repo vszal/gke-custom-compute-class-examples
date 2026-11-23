@@ -26,8 +26,9 @@ L4 via flex-start, then falls back to Spot if the queue is slow.
 
 - **Use a Job, not a Deployment** — flex-start capacity is time-bounded and meant
   to be released.
-- `capacityCheckWaitTimeSeconds: 1800` caps the wait at this priority before
-  falling through to Spot.
+- `capacityCheckWaitTimeSeconds: 1800` (GKE `1.33.1-gke.1788000+`) extends how
+  long GKE keeps retrying before falling through to Spot (if unset, GKE falls
+  back once the initial provisioning attempt fails, ~3 min).
 - For multi-day runs, uncomment `flexStart.nodeRecycling.leadTimeSeconds` so GKE
   drains a node ahead of its lease end for a clean checkpoint handoff.
 

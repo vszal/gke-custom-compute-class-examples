@@ -23,8 +23,9 @@ spec:
   #   - Integer 1-1000; HIGHER = more preferred.
   #   - Evaluation is driven by SCORE, not by declaration order. Rules that
   #     share a score form one "tier" and are evaluated together.
-  #   - Within a tier the tie is broken by LOWEST UNIT COST, so GKE provisions
-  #     whichever family in that tier is cheapest AND available right now.
+  #   - Within a tier the tie is broken by LOWEST UNIT COST via the autoscaler
+  #     expander (with random tie-breaking when costs are equal — not round-robin),
+  #     so GKE provisions whichever family in that tier is cheapest AND available.
   #   - MAXIMUM 3 rules may share the same score.
   #   - All-or-nothing: if ANY rule sets priorityScore, EVERY rule must.
   #
