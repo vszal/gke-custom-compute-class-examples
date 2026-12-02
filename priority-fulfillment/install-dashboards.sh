@@ -154,7 +154,7 @@ for f in "${DASHBOARDS[@]}"; do
         echo "  ! could not read the current etag; skipping (delete it and re-run to recreate)"
         continue
       fi
-      tmp="$(mktemp -t ccc-dashboard)"
+      tmp="$(mktemp "${TMPDIR:-/tmp}/ccc-dashboard.XXXXXX")"
       python3 -c 'import json,sys
 d = json.load(open(sys.argv[1]))
 d["name"], d["etag"] = sys.argv[2], sys.argv[3]

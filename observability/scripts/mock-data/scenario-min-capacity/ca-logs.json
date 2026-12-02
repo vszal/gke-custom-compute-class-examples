@@ -17,11 +17,11 @@
         "triggeringPods": [
           {
             "controller": {
-              "apiVersion": "autoscaling.gke.io/v1",
+              "apiVersion": "cloud.google.com/v1",
               "kind": "ComputeClass",
               "name": "meta-tpu-serving-ccc"
             },
-            "name": "min-capacity-priority-pod-meta-tpu-serving-ccc-1-0",
+            "name": "min-nodes-fake-priority-pod-meta-tpu-serving-ccc-1-0",
             "namespace": "kube-system"
           }
         ]
@@ -37,11 +37,11 @@
             "podGroup": {
               "samplePod": {
                 "controller": {
-                  "apiVersion": "autoscaling.gke.io/v1",
+                  "apiVersion": "cloud.google.com/v1",
                   "kind": "ComputeClass",
                   "name": "meta-tpu-serving-ccc"
                 },
-                "name": "min-capacity-priority-pod-meta-tpu-serving-ccc-0-1",
+                "name": "min-nodes-fake-priority-pod-meta-tpu-serving-ccc-0-1",
                 "namespace": "kube-system"
               },
               "totalPodCount": 2
@@ -74,7 +74,9 @@
       "noScaleDown": {
         "nodes": [
           {
-            "nodeName": "gke-cls-nap-tpu-res-a-node-01",
+            "node": {
+              "name": "gke-cls-nap-tpu-res-a-node-01"
+            },
             "reason": {
               "messageId": "no.scale.down.node.no.place.to.move.pods"
             }

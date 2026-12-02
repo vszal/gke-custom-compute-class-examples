@@ -3,7 +3,8 @@
 # monitor-hard-stockouts.sh
 # Hard stockout detection and alerting tool for GKE ComputeClasses.
 # Triangulates:
-#   1. ComputeClassStatus (all priorities in ProvisioningSuspended / RuleMisconfigured)
+#   1. ComputeClassStatus (all priorities in ProvisioningSuspended / RuleMisconfigured,
+#      tracked separately from partial/zonal ProvisioningConstrained)
 #      OR Pre-Rollout Live Inference (spec.priorities + Pending Pods + 0 scaled nodes)
 #   2. Cluster Autoscaler Visibility Logs (noDecisionStatus.noScaleUp with unhandledPodGroups)
 #   3. Kubernetes Pod Warning Events (Warning FailedScaleUp / NotTriggerScaleUp)
@@ -23,45 +24,89 @@ LOCATION=""
 MOCK_DIR=""
 OUTPUT_JSON=false
 
+K8S_LABEL_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'
+K8S_SUBDOMAIN_RE='^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'
+
 usage() {
+  local exit_code="${1:-1}"
+  if [[ "$exit_code" -ne 0 ]]; then
+    exec >&2
+  fi
   cat <<EOF
-Usage: $(basename "$0") [OPTIONS]
+Usage: $(basename "$0") [--ccc <name> | <name>] [OPTIONS]
 
 Options:
   --ccc <name>         Name of ComputeClass to evaluate
   --context <ctx>      Kubernetes kubeconfig context to use (optional)
   --mock <dir>         Path to mock directory containing computeclass.json, visibility-logs.json, pod-events.json
-  --project <id>       Google Cloud Project ID (required for live CA visibility log query)
-  --cluster <name>     GKE Cluster Name (required for live CA visibility log query)
-  --location <loc>     GKE Cluster Location (region or zone)
+  --project <id>       Google Cloud Project ID (optional; required for live CA visibility log query)
+  --cluster <name>     GKE Cluster Name (optional; required for live CA visibility log query)
+  --location <loc>     GKE Cluster Location (region or zone; optional Cloud Logging filter)
   --json               Output structured JSON report
   -h, --help           Show this help message
 EOF
-  exit 1
+  exit "$exit_code"
 }
 
+require_arg() {
+  if [[ $# -lt 2 || -z "${2:-}" ]]; then
+    echo "Error: Option '$1' requires a non-empty value." >&2
+    usage 1
+  fi
+}
+
+validate_identifier() {
+  local label="$1"
+  local value="$2"
+  local pattern="$3"
+  if [[ -n "$value" && ! "$value" =~ $pattern ]]; then
+    echo "Error: Invalid ${label} '${value}'. Must match ${pattern}." >&2
+    exit 1
+  fi
+}
+
+POSITIONAL_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --ccc) CCC_NAME="$2"; shift 2 ;;
-    --context) KUBE_CONTEXT="$2"; shift 2 ;;
-    --mock) MOCK_DIR="$2"; shift 2 ;;
-    --project) PROJECT_ID="$2"; shift 2 ;;
-    --cluster) CLUSTER_NAME="$2"; shift 2 ;;
-    --location) LOCATION="$2"; shift 2 ;;
+    --ccc) require_arg "$@"; CCC_NAME="$2"; shift 2 ;;
+    --context) require_arg "$@"; KUBE_CONTEXT="$2"; shift 2 ;;
+    --mock) require_arg "$@"; MOCK_DIR="$2"; shift 2 ;;
+    --project) require_arg "$@"; PROJECT_ID="$2"; shift 2 ;;
+    --cluster) require_arg "$@"; CLUSTER_NAME="$2"; shift 2 ;;
+    --location) require_arg "$@"; LOCATION="$2"; shift 2 ;;
     --json) OUTPUT_JSON=true; shift ;;
-    -h|--help) usage ;;
-    *) echo "Unknown option: $1" >&2; usage ;;
+    -h|--help) usage 0 ;;
+    --) shift; POSITIONAL_ARGS+=("$@"); break ;;
+    -*) echo "Unknown option: $1" >&2; usage 1 ;;
+    *) POSITIONAL_ARGS+=("$1"); shift ;;
   esac
 done
+
+if [[ ${#POSITIONAL_ARGS[@]} -gt 0 ]]; then
+  if [[ -z "$CCC_NAME" ]]; then
+    CCC_NAME="${POSITIONAL_ARGS[0]}"
+  else
+    echo "Error: Unexpected positional argument '${POSITIONAL_ARGS[0]}' (ComputeClass already specified via --ccc)." >&2
+    usage 1
+  fi
+fi
+if [[ ${#POSITIONAL_ARGS[@]} -gt 1 ]]; then
+  echo "Error: Too many positional arguments." >&2
+  usage 1
+fi
+
+validate_identifier "ComputeClass name" "$CCC_NAME" "$K8S_SUBDOMAIN_RE"
+validate_identifier "cluster name" "$CLUSTER_NAME" "$K8S_LABEL_RE"
+validate_identifier "location" "$LOCATION" "$K8S_LABEL_RE"
 
 if ! command -v jq &>/dev/null; then
   echo "Error: 'jq' is required but not installed." >&2
   exit 1
 fi
 
-KUBECTL_ARGS=()
+KUBECTL_CMD=(kubectl)
 if [[ -n "$KUBE_CONTEXT" ]]; then
-  KUBECTL_ARGS+=("--context=$KUBE_CONTEXT")
+  KUBECTL_CMD+=(--context "$KUBE_CONTEXT")
 fi
 
 # Load ComputeClass data
@@ -83,12 +128,13 @@ else
     echo "Error: 'kubectl' is required in live mode." >&2
     exit 1
   fi
-  CCC_DATA=$(kubectl "${KUBECTL_ARGS[@]}" get computeclass "$CCC_NAME" -o json)
+  CCC_DATA=$("${KUBECTL_CMD[@]}" get computeclass "$CCC_NAME" -o json)
 fi
 
 WHEN_UNSATISFIABLE=$(echo "$CCC_DATA" | jq -r '.spec.whenUnsatisfiable // "DoNotScaleUp"')
 PRIORITY_STATUSES=$(echo "$CCC_DATA" | jq -c '.status.priorityStatuses // []')
 SPEC_PRIORITIES=$(echo "$CCC_DATA" | jq -c '.spec.priorities // []')
+SPEC_PRIORITIES_COUNT=$(echo "$SPEC_PRIORITIES" | jq 'length')
 STATUS_MODE="CRD status.priorityStatuses"
 
 # Load CA Visibility Logs
@@ -99,27 +145,42 @@ if [[ -n "$MOCK_DIR" ]]; then
   fi
 else
   if [[ -n "$PROJECT_ID" && -n "$CLUSTER_NAME" ]]; then
-    FILTER="log_id(\"container.googleapis.com/cluster-autoscaler-visibility\") AND resource.labels.cluster_name=\"$CLUSTER_NAME\" AND jsonPayload.noDecisionStatus.noScaleUp:*"
-    VIS_LOGS=$(gcloud logging read "$FILTER" --project="$PROJECT_ID" --format=json --limit=10 2>/dev/null || echo "[]")
+    if ! command -v gcloud &>/dev/null; then
+      echo "Error: 'gcloud' is required for live CA visibility log query." >&2
+      exit 1
+    fi
+    LOCATION_FILTER=""
+    if [[ -n "$LOCATION" ]]; then
+      LOCATION_FILTER=" AND resource.labels.location=\"$LOCATION\""
+    fi
+    FILTER="log_id(\"container.googleapis.com/cluster-autoscaler-visibility\") AND resource.labels.cluster_name=\"$CLUSTER_NAME\"${LOCATION_FILTER} AND jsonPayload.noDecisionStatus.noScaleUp:*"
+    RAW_VIS=$(gcloud logging read "$FILTER" --project="$PROJECT_ID" --format=json --limit=10 2>/dev/null || true)
+    if [[ -n "$RAW_VIS" ]]; then
+      VIS_LOGS="$RAW_VIS"
+    fi
   fi
 fi
 
-# In live mode, identify pods belonging to this ComputeClass to scope events/logs
-CCC_POD_NAMES_JSON="[]"
+# In live mode, identify pods belonging to this ComputeClass by namespace/name
+CCC_POD_KEYS_JSON="[]"
 if [[ -z "$MOCK_DIR" ]] && command -v kubectl &>/dev/null; then
-  CCC_POD_NAMES_JSON=$(kubectl "${KUBECTL_ARGS[@]}" get pods --all-namespaces -o json 2>/dev/null | jq -c --arg ccc "$CCC_NAME" '
-    [ .items[]? | select((.spec.nodeSelector["cloud.google.com/compute-class"] // "") == $ccc) | .metadata.name ]
+  CCC_POD_KEYS_JSON=$("${KUBECTL_CMD[@]}" get pods --all-namespaces -o json 2>/dev/null | jq -c --arg ccc "$CCC_NAME" '
+    [ .items[]? |
+      select((.spec.nodeSelector["cloud.google.com/compute-class"] // "") == $ccc) |
+      ((.metadata.namespace // "default") + "/" + .metadata.name)
+    ] | unique
   ' || echo "[]")
 fi
 
-# Extract unhandled pod groups from noScaleUp
-UNHANDLED_POD_GROUPS=$(echo "$VIS_LOGS" | jq -c --argjson cccPods "$CCC_POD_NAMES_JSON" --arg isMock "$MOCK_DIR" '
+# Extract unhandled pod groups from noScaleUp (in live mode, return [] when no pods match $CCC_NAME)
+UNHANDLED_POD_GROUPS=$(echo "$VIS_LOGS" | jq -c --argjson cccPods "$CCC_POD_KEYS_JSON" --arg isMock "$MOCK_DIR" '
   if type == "array" then . else [.] end |
   map(.jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups // []) |
   flatten |
-  unique_by(.podGroup.samplePod.name) |
-  if ($isMock != "" or ($cccPods | length) == 0) then .
-  else map(select(.podGroup.samplePod.name as $pname | ($cccPods | index($pname)) != null))
+  unique_by((.podGroup.samplePod.namespace // "default") + "/" + (.podGroup.samplePod.name // "")) |
+  if $isMock != "" then .
+  elif ($cccPods | length) == 0 then []
+  else map(select((((.podGroup.samplePod.namespace // "default") + "/" + (.podGroup.samplePod.name // "")) as $pkey | ($cccPods | index($pkey)) != null)))
   end
 ')
 
@@ -127,25 +188,53 @@ UNHANDLED_POD_COUNT=$(echo "$UNHANDLED_POD_GROUPS" | jq '
   [ .[]?.podGroup.totalPodCount // 0 ] | add // 0
 ')
 
-NO_SCALEUP_REASON=$(echo "$VIS_LOGS" | jq -r '
+NO_SCALEUP_REASON=$(echo "$VIS_LOGS" | jq -r --argjson cccPods "$CCC_POD_KEYS_JSON" --arg isMock "$MOCK_DIR" '
   if type == "array" then . else [.] end |
-  map(.jsonPayload.noDecisionStatus.noScaleUp.reason.messageId // (.jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups[0]?.rejectedMigs[0]?.reason.messageId) // empty) |
+  if $isMock != "" then
+    map(
+      .jsonPayload.noDecisionStatus.noScaleUp.reason.messageId //
+      (.jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups[0]?.rejectedMigs[0]?.reason.messageId) //
+      (.jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups[0]?.napFailureReasons[0]?.messageId) //
+      empty
+    )
+  elif ($cccPods | length) == 0 then
+    []
+  else
+    map(
+      (.jsonPayload.noDecisionStatus.noScaleUp // null) as $nsu |
+      if $nsu == null then empty
+      else
+        [ ($nsu.unhandledPodGroups // [])[] |
+          select((((.podGroup.samplePod.namespace // "default") + "/" + (.podGroup.samplePod.name // "")) as $pkey | ($cccPods | index($pkey)) != null))
+        ] as $matchedGroups |
+        if ($matchedGroups | length) > 0 then
+          ($matchedGroups[0].rejectedMigs[0]?.reason.messageId //
+           $matchedGroups[0].napFailureReasons[0]?.messageId //
+           $nsu.reason.messageId //
+           empty)
+        else
+          empty
+        end
+      end
+    )
+  end |
   map(select(. != "")) |
   first // "N/A"
 ')
 
-# Load Pod Events
+# Load Pod Events (scoped to Pod kind and namespace/name in live mode)
 POD_EVENTS="[]"
 if [[ -n "$MOCK_DIR" ]]; then
   if [[ -f "$MOCK_DIR/pod-events.json" ]]; then
     POD_EVENTS=$(cat "$MOCK_DIR/pod-events.json" | jq -c '.items // []')
   fi
 else
-  if command -v kubectl &>/dev/null; then
-    POD_EVENTS=$(kubectl "${KUBECTL_ARGS[@]}" get events --all-namespaces -o json 2>/dev/null | jq -c --argjson cccPods "$CCC_POD_NAMES_JSON" '
+  if command -v kubectl &>/dev/null && [[ $(echo "$CCC_POD_KEYS_JSON" | jq 'length') -gt 0 ]]; then
+    POD_EVENTS=$("${KUBECTL_CMD[@]}" get events --all-namespaces -o json 2>/dev/null | jq -c --argjson cccPods "$CCC_POD_KEYS_JSON" '
       [ .items[]? |
+        select(.involvedObject.kind == "Pod") |
         select(.reason == "FailedScaleUp" or .reason == "NotTriggerScaleUp") |
-        select(($cccPods | length) == 0 or (.involvedObject.name as $n | ($cccPods | index($n)) != null))
+        select((((.involvedObject.namespace // "default") + "/" + (.involvedObject.name // "")) as $pkey | ($cccPods | index($pkey)) != null))
       ]
     ' || echo "[]")
   fi
@@ -156,9 +245,9 @@ FAILED_SCALEUP_EVENTS=$(echo "$POD_EVENTS" | jq -c '
     select(.reason == "FailedScaleUp" or .reason == "NotTriggerScaleUp") |
     {
       pod: .involvedObject.name,
-      namespace: .involvedObject.namespace,
+      namespace: (.involvedObject.namespace // "default"),
       reason: .reason,
-      message: .message,
+      message: (.message // ""),
       count: (.count // 1),
       lastTimestamp: (.lastTimestamp // .eventTime // "recent")
     }
@@ -167,65 +256,126 @@ FAILED_SCALEUP_EVENTS=$(echo "$POD_EVENTS" | jq -c '
 
 FAILED_SCALEUP_COUNT=$(echo "$FAILED_SCALEUP_EVENTS" | jq 'length')
 
+CONSTRAINED_RULES="[]"
+CONSTRAINED_COUNT=0
+
 # Evaluate priorities (CRD status vs Pre-Rollout Live Inference)
 if [[ $(echo "$PRIORITY_STATUSES" | jq 'length') -gt 0 ]]; then
-  TOTAL_PRIORITIES=$(echo "$PRIORITY_STATUSES" | jq 'length')
-  SUSPENDED_RULES=$(echo "$PRIORITY_STATUSES" | jq -c '
+  # Exclude synthetic ScaleUpAnyway and implicit len(spec.priorities) entries from declared priorities
+  DECLARED_STATUSES=$(echo "$PRIORITY_STATUSES" | jq -c --argjson specCount "$SPEC_PRIORITIES_COUNT" '
     [ .[] |
-      select(any(.conditions[]?; (.type == "ProvisioningSuspended" or .type == "ProvisioningConstrained") and .status == "True")) |
+      select(.identifier != "ScaleUpAnyway") |
+      (.identifier | tonumber? // null) as $idNum |
+      select($specCount == 0 or $idNum == null or $idNum < $specCount)
+    ]
+  ')
+  TOTAL_PRIORITIES=$(echo "$DECLARED_STATUSES" | jq 'length')
+
+  SUSPENDED_RULES=$(echo "$DECLARED_STATUSES" | jq -c '
+    def parse_iso($s):
+      if ($s | type) == "string" and $s != "" then
+        ($s | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch null)
+      else null end;
+    now as $now |
+    [ .[] |
+      select(any(.conditions[]?; .type == "ProvisioningSuspended" and .status == "True")) |
+      ([.conditions[]? | select(.type == "ProvisioningSuspended" and .status == "True")] | first) as $cond |
+      ($cond.lastTransitionTime // null) as $startedAt |
+      parse_iso($startedAt) as $startEpoch |
+      ([$cond.message // "" | capture("until (?<until>[^.]+)").until] | first // null) as $untilRaw |
+      ([$cond.message // "" | capture("until (?<u_ts>[0-9-]+ [0-9:]+) UTC").u_ts + "Z" | sub(" "; "T") | try fromdateiso8601 catch null] | first // null) as $untilEpoch |
       {
         identifier: .identifier,
-        conditionType: ([.conditions[]? | select((.type == "ProvisioningSuspended" or .type == "ProvisioningConstrained") and .status == "True") | .type] | first // "ProvisioningSuspended"),
-        reason: ([.conditions[]? | select((.type == "ProvisioningSuspended" or .type == "ProvisioningConstrained") and .status == "True") | .reason] | first // "Unknown"),
-        message: ([.conditions[]? | select((.type == "ProvisioningSuspended" or .type == "ProvisioningConstrained") and .status == "True") | .message] | first // ""),
-        until: ([.conditions[]? | select((.type == "ProvisioningSuspended" or .type == "ProvisioningConstrained") and .status == "True") | .message | capture("until (?<until>[^.]+)").until] | first // null)
+        conditionType: ($cond.type // "ProvisioningSuspended"),
+        reason: ($cond.reason // "Unknown"),
+        message: ($cond.message // ""),
+        startedAt: $startedAt,
+        until: $untilRaw,
+        timerMode: (if $untilEpoch != null then "fixed_until" elif ($cond.reason // "") == "CapacityConstrained" then "dynamic_poll" else "unknown" end),
+        appliedSeconds: (if ($untilEpoch != null and $startEpoch != null) then (($untilEpoch - $startEpoch) | floor) else null end),
+        remainingSeconds: (if $untilEpoch != null then (($untilEpoch - $now) | if . < 0 then 0 else (. | floor) end) else null end)
       }
     ]
   ')
 
-  MISCONFIGURED_RULES=$(echo "$PRIORITY_STATUSES" | jq -c '
+  CONSTRAINED_RULES=$(echo "$DECLARED_STATUSES" | jq -c '
+    def parse_iso($s):
+      if ($s | type) == "string" and $s != "" then
+        ($s | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch null)
+      else null end;
+    now as $now |
+    [ .[] |
+      select(
+        (any(.conditions[]?; .type == "ProvisioningSuspended" and .status == "True") | not) and
+        any(.conditions[]?; .type == "ProvisioningConstrained" and .status == "True")
+      ) |
+      ([.conditions[]? | select(.type == "ProvisioningConstrained" and .status == "True")] | first) as $cond |
+      ($cond.lastTransitionTime // null) as $startedAt |
+      parse_iso($startedAt) as $startEpoch |
+      ([$cond.message // "" | capture("until (?<until>[^.]+)").until] | first // null) as $untilRaw |
+      ([$cond.message // "" | capture("until (?<u_ts>[0-9-]+ [0-9:]+) UTC").u_ts + "Z" | sub(" "; "T") | try fromdateiso8601 catch null] | first // null) as $untilEpoch |
+      {
+        identifier: .identifier,
+        conditionType: ($cond.type // "ProvisioningConstrained"),
+        reason: ($cond.reason // "Unknown"),
+        message: ($cond.message // ""),
+        startedAt: $startedAt,
+        until: $untilRaw,
+        timerMode: (if $untilEpoch != null then "fixed_until" elif ($cond.reason // "") == "CapacityConstrained" then "dynamic_poll" else "unknown" end),
+        appliedSeconds: (if ($untilEpoch != null and $startEpoch != null) then (($untilEpoch - $startEpoch) | floor) else null end),
+        remainingSeconds: (if $untilEpoch != null then (($untilEpoch - $now) | if . < 0 then 0 else (. | floor) end) else null end)
+      }
+    ]
+  ')
+
+  MISCONFIGURED_RULES=$(echo "$DECLARED_STATUSES" | jq -c '
     [ .[] |
       select(any(.conditions[]?; .type == "RuleMisconfigured" and .status == "True")) |
       {
         identifier: .identifier,
-        reason: ([.conditions[]? | select(.type == "RuleMisconfigured") | .reason] | first // "Unknown"),
-        message: ([.conditions[]? | select(.type == "RuleMisconfigured") | .message] | first // "")
+        reason: ([.conditions[]? | select(.type == "RuleMisconfigured" and .status == "True") | .reason] | first // "Unknown"),
+        message: ([.conditions[]? | select(.type == "RuleMisconfigured" and .status == "True") | .message] | first // "")
       }
     ]
   ')
 
-  ACTIVE_RULES=$(echo "$PRIORITY_STATUSES" | jq -c '
+  # ProvisioningConstrained still has healthy zones/shapes available, so only ProvisioningSuspended
+  # and RuleMisconfigured remove a priority from active availability.
+  ACTIVE_RULES=$(echo "$DECLARED_STATUSES" | jq -c '
     [ .[] |
       select(
-        (any(.conditions[]?; (.type == "ProvisioningSuspended" or .type == "ProvisioningConstrained") and .status == "True") | not) and
+        (any(.conditions[]?; .type == "ProvisioningSuspended" and .status == "True") | not) and
         (any(.conditions[]?; .type == "RuleMisconfigured" and .status == "True") | not)
       )
     ]
   ')
 
   SUSPENDED_COUNT=$(echo "$SUSPENDED_RULES" | jq 'length')
+  CONSTRAINED_COUNT=$(echo "$CONSTRAINED_RULES" | jq 'length')
   MISCONFIGURED_COUNT=$(echo "$MISCONFIGURED_RULES" | jq 'length')
   ACTIVE_COUNT=$(echo "$ACTIVE_RULES" | jq 'length')
 
   EARLIEST_UNTIL=$(echo "$SUSPENDED_RULES" | jq -r '
-    [ .[] | select(.until != null) | .until ] | sort | first // "N/A"
+    . as $rules |
+    ([ $rules[] | select(.until != null) | .until ] | sort | first) //
+    (if any($rules[]; .timerMode == "dynamic_poll") then "Dynamic poll (every 10-20s; no fixed timer)" else "N/A" end)
   ')
 else
   # Pre-Rollout Live Inference Mode
   STATUS_MODE="Pre-Rollout Live Inference (spec.priorities + CA Visibility + Pod Warning Events)"
-  TOTAL_PRIORITIES=$(echo "$SPEC_PRIORITIES" | jq 'length')
+  TOTAL_PRIORITIES="$SPEC_PRIORITIES_COUNT"
   # Check if there are pending pods targeting this ComputeClass
   PENDING_CCC_PODS=0
   SCALED_CCC_NODES=0
   if [[ -z "$MOCK_DIR" ]] && command -v kubectl &>/dev/null; then
-    PENDING_CCC_PODS=$(kubectl "${KUBECTL_ARGS[@]}" get pods --all-namespaces -o json 2>/dev/null | jq --arg ccc "$CCC_NAME" '
+    PENDING_CCC_PODS=$("${KUBECTL_CMD[@]}" get pods --all-namespaces -o json 2>/dev/null | jq --arg ccc "$CCC_NAME" '
       [ .items[]? | select(
           .status.phase == "Pending" and
           ((.spec.nodeSelector["cloud.google.com/compute-class"] // "") == $ccc)
         )
       ] | length
     ' || echo 0)
-    SCALED_CCC_NODES=$(kubectl "${KUBECTL_ARGS[@]}" get nodes -l "cloud.google.com/compute-class=$CCC_NAME" -o json 2>/dev/null | jq '.items | length' || echo 0)
+    SCALED_CCC_NODES=$("${KUBECTL_CMD[@]}" get nodes -l "cloud.google.com/compute-class=$CCC_NAME" -o json 2>/dev/null | jq '.items | length' || echo 0)
   fi
 
   if [[ "$UNHANDLED_POD_COUNT" -eq 0 && "$PENDING_CCC_PODS" -gt 0 ]]; then
@@ -273,6 +423,7 @@ if [[ "$OUTPUT_JSON" == true ]]; then
     --arg whenUnsat "$WHEN_UNSATISFIABLE" \
     --argjson totalPriorities "$TOTAL_PRIORITIES" \
     --argjson suspendedCount "$SUSPENDED_COUNT" \
+    --argjson constrainedCount "$CONSTRAINED_COUNT" \
     --argjson misconfiguredCount "$MISCONFIGURED_COUNT" \
     --argjson activeCount "$ACTIVE_COUNT" \
     --arg earliestUntil "$EARLIEST_UNTIL" \
@@ -281,6 +432,7 @@ if [[ "$OUTPUT_JSON" == true ]]; then
     --argjson unhandledPods "$UNHANDLED_POD_COUNT" \
     --argjson unhandledPodGroups "$UNHANDLED_POD_GROUPS" \
     --argjson suspendedRules "$SUSPENDED_RULES" \
+    --argjson constrainedRules "$CONSTRAINED_RULES" \
     --argjson failedScaleupEvents "$FAILED_SCALEUP_EVENTS" \
     '{
       computeClass: $ccc,
@@ -288,10 +440,11 @@ if [[ "$OUTPUT_JSON" == true ]]; then
       whenUnsatisfiable: $whenUnsat,
       evaluation: {
         isHardStockout: ($isHardStockout == "true"),
-        severity: (if $isHardStockout == "true" then "CRITICAL" else "OK" end),
+        severity: (if $isHardStockout == "true" then "CRITICAL" elif $constrainedCount > 0 then "WARNING" else "OK" end),
         totalPriorities: $totalPriorities,
         activePriorities: $activeCount,
         suspendedPriorities: $suspendedCount,
+        constrainedPriorities: $constrainedCount,
         misconfiguredPriorities: $misconfiguredCount,
         earliestBackoffExpiration: $earliestUntil
       },
@@ -303,7 +456,8 @@ if [[ "$OUTPUT_JSON" == true ]]; then
         failedScaleUpEvents: $failedScaleupEvents
       },
       priorityDetails: {
-        suspendedRules: $suspendedRules
+        suspendedRules: $suspendedRules,
+        constrainedRules: $constrainedRules
       }
     }'
   exit 0
@@ -321,7 +475,8 @@ GKE ComputeClass Hard Stockout Monitoring & Alert Report
     whenUnsatisfiable:          $WHEN_UNSATISFIABLE
     Total Priority Rules:       $TOTAL_PRIORITIES
     Active Provisioning Rules:  $ACTIVE_COUNT
-    Suspended Rules (Cooldown): $SUSPENDED_COUNT
+    Suspended Rules (Full):     $SUSPENDED_COUNT
+    Constrained Rules (Zonal):  $CONSTRAINED_COUNT
     Misconfigured Rules:        $MISCONFIGURED_COUNT
 
 [2] Stockout Status & Severity Assessment:
@@ -334,9 +489,14 @@ if [[ "$IS_HARD_STOCKOUT" == true ]]; then
                                 Workloads targeting '$CCC_NAME' are unschedulable ($WHEN_UNSATISFIABLE).
     Earliest Backoff Expiry:    $EARLIEST_UNTIL
 EOF
+elif [[ "$CONSTRAINED_COUNT" -gt 0 ]]; then
+  cat <<EOF
+    STATUS:                     WARNING - PARTIAL / ZONAL CONSTRAINT
+    Impact:                     $ACTIVE_COUNT priority rule(s) remain active ($CONSTRAINED_COUNT partially constrained in specific zones).
+EOF
 else
   cat <<EOF
-    STATUS:                     HEALTHY / PARTIAL
+    STATUS:                     HEALTHY
     Impact:                     $ACTIVE_COUNT priority rules are active and available for scale-up.
 EOF
 fi
@@ -348,30 +508,52 @@ EOF
 
 if [[ "$SUSPENDED_COUNT" -gt 0 ]]; then
   echo "    Suspended / Unsatisfiable Priority Rules ($SUSPENDED_COUNT):"
-  for i in $(seq 0 $((SUSPENDED_COUNT - 1))); do
-    RULE=$(echo "$SUSPENDED_RULES" | jq -c ".[$i]")
-    R_ID=$(echo "$RULE" | jq -r '.identifier')
-    R_REASON=$(echo "$RULE" | jq -r '.reason')
-    R_UNTIL=$(echo "$RULE" | jq -r '.until // "N/A"')
-    R_MSG=$(echo "$RULE" | jq -r '.message')
-    echo "      • Priority [identifier: \"$R_ID\"]"
-    echo "        Reason:        $R_REASON"
-    echo "        Backoff Until: $R_UNTIL"
-    echo "        Detail:        $R_MSG"
-  done
+  echo "$SUSPENDED_RULES" | jq -r '
+    .[] |
+    (if .until != null then .until
+     elif .timerMode == "dynamic_poll" then "No fixed timer (re-polled every 10-20s)"
+     else "N/A" end) as $until |
+    (if .appliedSeconds != null and .remainingSeconds != null then
+       "\n        Backoff Timer: applied=\((.appliedSeconds / 60) | floor)m (\(.appliedSeconds)s), remaining=\((.remainingSeconds / 60) | floor)m\(.remainingSeconds % 60)s"
+     elif .timerMode == "dynamic_poll" then
+       "\n        Backoff Timer: dynamic capacity poll (10-20s refresh; no fixed local timer)"
+     else "" end) as $timing |
+    "      • Priority [identifier: \"\(.identifier)\"]\n" +
+    "        Reason:        \(.reason)\n" +
+    "        Started At:    \(.startedAt // "N/A")\n" +
+    "        Backoff Until: \($until)" + $timing + "\n" +
+    "        Detail:        \(.message)"
+  '
+fi
+
+if [[ "$CONSTRAINED_COUNT" -gt 0 ]]; then
+  echo "    Partially Constrained (Zonal) Priority Rules ($CONSTRAINED_COUNT):"
+  echo "$CONSTRAINED_RULES" | jq -r '
+    .[] |
+    (if .until != null then .until
+     elif .timerMode == "dynamic_poll" then "No fixed timer (re-polled every 10-20s)"
+     else "N/A" end) as $until |
+    (if .appliedSeconds != null and .remainingSeconds != null then
+       "\n        Backoff Timer: applied=\((.appliedSeconds / 60) | floor)m (\(.appliedSeconds)s), remaining=\((.remainingSeconds / 60) | floor)m\(.remainingSeconds % 60)s"
+     elif .timerMode == "dynamic_poll" then
+       "\n        Backoff Timer: dynamic capacity poll (10-20s refresh; no fixed local timer)"
+     else "" end) as $timing |
+    "      • Priority [identifier: \"\(.identifier)\"] (Partial/Zonal)\n" +
+    "        Reason:        \(.reason)\n" +
+    "        Started At:    \(.startedAt // "N/A")\n" +
+    "        Backoff Until: \($until)" + $timing + "\n" +
+    "        Detail:        \(.message)"
+  '
 fi
 
 if [[ "$MISCONFIGURED_COUNT" -gt 0 ]]; then
   echo "    Misconfigured Priority Rules ($MISCONFIGURED_COUNT):"
-  for i in $(seq 0 $((MISCONFIGURED_COUNT - 1))); do
-    RULE=$(echo "$MISCONFIGURED_RULES" | jq -c ".[$i]")
-    R_ID=$(echo "$RULE" | jq -r '.identifier')
-    R_REASON=$(echo "$RULE" | jq -r '.reason')
-    R_MSG=$(echo "$RULE" | jq -r '.message')
-    echo "      • Priority [identifier: \"$R_ID\"]"
-    echo "        Reason: $R_REASON"
-    echo "        Detail: $R_MSG"
-  done
+  echo "$MISCONFIGURED_RULES" | jq -r '
+    .[] |
+    "      • Priority [identifier: \"\(.identifier)\"]\n" +
+    "        Reason: \(.reason)\n" +
+    "        Detail: \(.message)"
+  '
 fi
 
 cat <<EOF

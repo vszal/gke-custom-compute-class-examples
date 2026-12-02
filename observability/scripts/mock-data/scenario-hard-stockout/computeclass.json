@@ -8,10 +8,10 @@
   "spec": {
     "priorities": [
       {
-        "machineFamily": "a3-highgpu-8g"
+        "machineType": "a3-highgpu-8g"
       },
       {
-        "machineFamily": "g2-standard-48"
+        "machineType": "g2-standard-48"
       }
     ],
     "whenUnsatisfiable": "DoNotScaleUp"

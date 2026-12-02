@@ -100,8 +100,9 @@ echo "Suite 3: monitor-hard-stockouts.sh --mock (Hard Stockout Text Report)"
 MONITOR_TEXT_OUT=$("$MONITOR_SCRIPT" --mock "$STOCKOUT_MOCK_DIR")
 
 assert_contains "Hard stockout status is CRITICAL" "$MONITOR_TEXT_OUT" "STATUS:                     CRITICAL - HARD STOCKOUT ACTIVE"
-assert_contains "Calculated earliest backoff expiry" "$MONITOR_TEXT_OUT" "Earliest Backoff Expiry:    2026-09-17 20:42:00 UTC"
-assert_contains "Reports all 2 priorities suspended" "$MONITOR_TEXT_OUT" "Suspended Rules (Cooldown): 2"
+assert_contains "Calculated earliest backoff expiry" "$MONITOR_TEXT_OUT" "Earliest Backoff Expiry:    2026-09-17 20:50:00 UTC"
+assert_contains "Reports 1 priority suspended" "$MONITOR_TEXT_OUT" "Suspended Rules (Full):     1"
+assert_contains "Reports 1 priority constrained" "$MONITOR_TEXT_OUT" "Constrained Rules (Zonal):  1"
 assert_contains "Reports 12 unsatisfied pods" "$MONITOR_TEXT_OUT" "Total Unsatisfied Pods:     12"
 assert_contains "Reports CA Visibility reason" "$MONITOR_TEXT_OUT" "No Scale-Up Reason:         no.scale.up.in.backoff"
 assert_contains "Reports Warning FailedScaleUp event" "$MONITOR_TEXT_OUT" "GCE out of resources"
@@ -119,14 +120,17 @@ assert_eq "JSON isHardStockout is true" \
 assert_eq "JSON severity is CRITICAL" \
   "$(echo "$MONITOR_JSON_OUT" | jq -r '.evaluation.severity')" "CRITICAL"
 
-assert_eq "JSON suspendedPriorities count is 2" \
-  "$(echo "$MONITOR_JSON_OUT" | jq -r '.evaluation.suspendedPriorities')" "2"
+assert_eq "JSON suspendedPriorities count is 1" \
+  "$(echo "$MONITOR_JSON_OUT" | jq -r '.evaluation.suspendedPriorities')" "1"
 
-assert_eq "JSON activePriorities count is 0" \
-  "$(echo "$MONITOR_JSON_OUT" | jq -r '.evaluation.activePriorities')" "0"
+assert_eq "JSON constrainedPriorities count is 1" \
+  "$(echo "$MONITOR_JSON_OUT" | jq -r '.evaluation.constrainedPriorities')" "1"
 
-assert_eq "JSON earliestBackoffExpiration is 2026-09-17 20:42:00 UTC" \
-  "$(echo "$MONITOR_JSON_OUT" | jq -r '.evaluation.earliestBackoffExpiration')" "2026-09-17 20:42:00 UTC"
+assert_eq "JSON activePriorities count is 1" \
+  "$(echo "$MONITOR_JSON_OUT" | jq -r '.evaluation.activePriorities')" "1"
+
+assert_eq "JSON earliestBackoffExpiration is 2026-09-17 20:50:00 UTC" \
+  "$(echo "$MONITOR_JSON_OUT" | jq -r '.evaluation.earliestBackoffExpiration')" "2026-09-17 20:50:00 UTC"
 
 assert_eq "JSON totalUnhandledPods is 12" \
   "$(echo "$MONITOR_JSON_OUT" | jq -r '.workloadImpact.totalUnhandledPods')" "12"
@@ -137,8 +141,8 @@ assert_eq "JSON caVisibilityReason is no.scale.up.in.backoff" \
 assert_eq "JSON Priority 0 appliedSeconds is 1200 (20m)" \
   "$(echo "$MONITOR_JSON_OUT" | jq -r '.priorityDetails.suspendedRules[0].appliedSeconds')" "1200"
 
-assert_eq "JSON Priority 1 appliedSeconds is 600 (10m)" \
-  "$(echo "$MONITOR_JSON_OUT" | jq -r '.priorityDetails.suspendedRules[1].appliedSeconds')" "600"
+assert_eq "JSON Priority 1 constrained appliedSeconds is 600 (10m)" \
+  "$(echo "$MONITOR_JSON_OUT" | jq -r '.priorityDetails.constrainedRules[0].appliedSeconds')" "600"
 
 assert_eq "JSON Priority 0 timerMode is fixed_until" \
   "$(echo "$MONITOR_JSON_OUT" | jq -r '.priorityDetails.suspendedRules[0].timerMode')" "fixed_until"
@@ -243,9 +247,10 @@ assert_contains "Reports SHORTFALL_UNFULFILLED status" "$MINCAP_TEXT_OUT" "Fulfi
 assert_contains "Reports effective node floor of 4" "$MINCAP_TEXT_OUT" "Effective Node Floor:  4 node(s) required"
 assert_contains "Reports Priority 0 reservation name" "$MINCAP_TEXT_OUT" "Reservation=gsc-tpu-cube-res-a"
 assert_contains "Reports CRD Condition MinCapacityProvisioned" "$MINCAP_TEXT_OUT" "CRD Condition: MinCapacityProvisioned=True (Reason: ProvisioningComplete)"
-assert_contains "Reports synthetic scale-up pod" "$MINCAP_TEXT_OUT" "min-capacity-priority-pod-meta-tpu-serving-ccc-1-0"
-assert_contains "Reports synthetic unhandled pod group" "$MINCAP_TEXT_OUT" "min-capacity-priority-pod-meta-tpu-serving-ccc-0-1"
-assert_contains "Reports expected WAI floor protection" "$MINCAP_TEXT_OUT" "[EXPECTED WAI] Nodes protected from scale-down by minimumCapacity floor"
+assert_contains "Reports formatted synthetic scale-up pod" "$MINCAP_TEXT_OUT" "Priority 1 MinimumCapacity Target (Slot 0)"
+assert_contains "Reports formatted synthetic unhandled pod group" "$MINCAP_TEXT_OUT" "Priority 0 MinimumCapacity Target (Slot 1)"
+assert_contains "Reports expected floor protection" "$MINCAP_TEXT_OUT" "[EXPECTED] Nodes protected from scale-down by minimumCapacity floor"
+assert_contains "Reports floor-protected node name" "$MINCAP_TEXT_OUT" "gke-cls-nap-tpu-res-a-node-01"
 
 # ------------------------------------------------------------------------------
 # Test Suite 7: verify-minimum-capacity.sh (JSON Mode)
@@ -265,6 +270,119 @@ assert_eq "JSON globalShortfall is 2" \
 
 assert_eq "JSON Priority 0 shortfall is 2" \
   "$(echo "$MINCAP_JSON_OUT" | jq -r '.priorityBreakdown[0].shortfall')" "2"
+
+# ------------------------------------------------------------------------------
+# Test Suite 8: Edge Cases (ScaleUpAnyway implicit rung, pre-rollout machineFamily,
+#               non-matching format_target, non-numeric priority identifiers)
+# ------------------------------------------------------------------------------
+echo ""
+echo "Suite 8: Edge-Case Regressions"
+
+EDGE_DIR="$TMP_MOCK_DIR/edge"
+mkdir -p "$EDGE_DIR/s8a" "$EDGE_DIR/s8b" "$EDGE_DIR/s8c" "$EDGE_DIR/s8d"
+
+# 8a: ScaleUpAnyway implicit numeric rung == len(spec.priorities) with NodeProvisioningInProgress
+cat > "$EDGE_DIR/s8a/pod.json" <<'EOF'
+{"metadata":{"name":"app-1","namespace":"default"},"spec":{"nodeName":"node-fallback","nodeSelector":{"cloud.google.com/compute-class":"my-ccc"}}}
+EOF
+cat > "$EDGE_DIR/s8a/nodes.json" <<'EOF'
+{"items":[{"metadata":{"name":"node-fallback","annotations":{"ccc_priority_index":"ccc_scale_up_anyway"},"labels":{"node.kubernetes.io/instance-type":"e2-standard-4"}}}]}
+EOF
+cat > "$EDGE_DIR/s8a/computeclass.json" <<'EOF'
+{
+  "metadata":{"name":"my-ccc"},
+  "spec":{"whenUnsatisfiable":"ScaleUpAnyway","priorities":[{"machineType":"c4-standard-4"},{"machineType":"c3-standard-4"}]},
+  "status":{"priorityStatuses":[
+    {"identifier":"0","conditions":[{"type":"ProvisioningSuspended","status":"True","reason":"OutOfResources","message":"Backing off until 2026-12-01 22:00:00 UTC."}]},
+    {"identifier":"1","conditions":[{"type":"ProvisioningSuspended","status":"True","reason":"OutOfResources","message":"Backing off until 2026-12-01 22:00:00 UTC."}]},
+    {"identifier":"2","conditions":[{"type":"NodeProvisioningInProgress","status":"True","reason":"PodPending","message":"1 new nodes will be added"}]},
+    {"identifier":"ScaleUpAnyway","conditions":[]}
+  ]}
+}
+EOF
+echo '[]' > "$EDGE_DIR/s8a/visibility-logs.json"
+S8A_JSON=$("$TRACE_SCRIPT" --mock "$EDGE_DIR/s8a" --pod app-1 --json)
+assert_eq "8a: Implicit rung '2' normalizes to ScaleUpAnyway" \
+  "$(echo "$S8A_JSON" | jq -r '.priorityAnalysis.winningPriorityIdentifier')" "ScaleUpAnyway"
+assert_eq "8a: ScaleUpAnyway traceabilityVerified is true" \
+  "$(echo "$S8A_JSON" | jq -r '.priorityAnalysis.traceabilityVerified')" "true"
+assert_eq "8a: Implicit rung '2' excluded from skippedPriorities" \
+  "$(echo "$S8A_JSON" | jq -c '[.priorityAnalysis.skippedPriorities[].identifier]')" '["0","1"]'
+
+# 8b: Pre-rollout inference with empty ccc_priority_index and machineFamily rule
+cat > "$EDGE_DIR/s8b/pod.json" <<'EOF'
+{"metadata":{"name":"app-1","namespace":"default"},"spec":{"nodeName":"node-c3","nodeSelector":{"cloud.google.com/compute-class":"my-ccc"}}}
+EOF
+cat > "$EDGE_DIR/s8b/computeclass.json" <<'EOF'
+{"metadata":{"name":"my-ccc"},"spec":{"priorities":[{"machineType":"c4-standard-4","spot":false},{"machineFamily":"c3","spot":false}]}}
+EOF
+cat > "$EDGE_DIR/s8b/nodes.json" <<'EOF'
+{"items":[{"metadata":{"name":"node-c3","labels":{"node.kubernetes.io/instance-type":"c3-standard-4","cloud.google.com/gke-spot":"false"}}}]}
+EOF
+cat > "$EDGE_DIR/s8b/visibility-logs.json" <<'EOF'
+[{"jsonPayload":{"decision":{"eventId":"e1","decideTime":"2026-12-01T00:00:00Z","scaleUp":{"triggeringPods":[{"name":"app-1","namespace":"default"}],"increasedMigs":[{"mig":{"nodepool":"nap-c3-standard-4-xyz","zone":"us-central1-a"},"requestedNodes":1}]}}}}]
+EOF
+S8B_JSON=$("$TRACE_SCRIPT" --mock "$EDGE_DIR/s8b" --pod app-1 --json)
+assert_eq "8b: Pre-rollout machineFamily infers winner '1'" \
+  "$(echo "$S8B_JSON" | jq -r '.priorityAnalysis.winningPriorityIdentifier')" "1"
+assert_eq "8b: Pre-rollout machineFamily marks Priority 0 skipped" \
+  "$(echo "$S8B_JSON" | jq -c '[.priorityAnalysis.skippedPriorities[].identifier]')" '["0"]'
+
+# 8c: verify-minimum-capacity.sh preserves non-matching min-nodes-fake-* pod names
+cat > "$EDGE_DIR/s8c/computeclass.json" <<'EOF'
+{"metadata":{"name":"my-ccc"},"spec":{"minimumCapacity":{"targetNodeCount":2},"priorities":[{"machineType":"n2-standard-4","minimumCapacity":{"targetNodeCount":2}}]}}
+EOF
+echo '{"items":[]}' > "$EDGE_DIR/s8c/nodes.json"
+cat > "$EDGE_DIR/s8c/visibility-logs.json" <<'EOF'
+[
+  {"jsonPayload":{"decision":{"eventId":"ev1","decideTime":"2026-12-01T00:00:00Z","scaleUp":{"increasedMigs":[{"mig":{"nodepool":"p1","zone":"us-central1-a"},"requestedNodes":2}],"triggeringPods":[{"name":"min-nodes-fake-priority-pod-weird","controller":{"name":"my-ccc"}},{"name":"min-nodes-fake-0","controller":{"name":"my-ccc"}}]}}}},
+  {"jsonPayload":{"noDecisionStatus":{"noScaleUp":{"unhandledPodGroups":[{"podGroup":{"totalPodCount":1,"samplePod":{"name":"min-nodes-fake-ccc-pod-weird","controller":{"name":"my-ccc"}}},"rejectedMigs":[{"reason":{"messageId":"no.scale.up.mig.skipped"}}]}]}}}}
+]
+EOF
+S8C_JSON=$("$VERIFY_MINCAP_SCRIPT" --mock "$EDGE_DIR/s8c" --ccc my-ccc --json)
+assert_eq "8c: Non-matching trigger target preserved verbatim" \
+  "$(echo "$S8C_JSON" | jq -c '.proactiveScaleUpEvents[0].triggerTargets')" '["min-nodes-fake-priority-pod-weird","MinimumCapacity Placeholder (Slot 0)"]'
+assert_eq "8c: Non-matching shortfall samplePod preserved" \
+  "$(echo "$S8C_JSON" | jq -r '.shortfallDiagnostics[0].samplePod')" "min-nodes-fake-ccc-pod-weird"
+
+# 8d: monitor-hard-stockouts.sh preserves non-numeric identifiers and excludes implicit rung >= specCount
+cat > "$EDGE_DIR/s8d/computeclass.json" <<'EOF'
+{
+  "metadata":{"name":"my-ccc"},
+  "spec":{"priorities":[{"machineType":"c4-standard-4"},{"machineType":"c3-standard-4"}]},
+  "status":{"priorityStatuses":[
+    {"identifier":"0","conditions":[{"type":"ProvisioningSuspended","status":"True","reason":"OutOfResources","message":"Backing off until 2026-12-01 23:00:00 UTC."}]},
+    {"identifier":"custom-rule","conditions":[{"type":"ProvisioningSuspended","status":"True","reason":"OutOfResources","message":"Backing off until 2026-12-01 23:00:00 UTC."}]},
+    {"identifier":"2","conditions":[]},
+    {"identifier":"ScaleUpAnyway","conditions":[]}
+  ]}
+}
+EOF
+echo '[]' > "$EDGE_DIR/s8d/visibility-logs.json"
+echo '{"items":[]}' > "$EDGE_DIR/s8d/pod-events.json"
+S8D_JSON=$("$MONITOR_SCRIPT" --mock "$EDGE_DIR/s8d" --ccc my-ccc --json)
+assert_eq "8d: Non-numeric identifier preserved and implicit rung '2' excluded" \
+  "$(echo "$S8D_JSON" | jq -c '[.priorityDetails.suspendedRules[].identifier]')" '["0","custom-rule"]'
+assert_eq "8d: totalPriorities counts only declared entries (2)" \
+  "$(echo "$S8D_JSON" | jq -r '.evaluation.totalPriorities')" "2"
+
+# 8e: Pre-rollout inference does not misattribute prefix-overlapping machineType (n2-standard-4 vs n2-standard-48)
+mkdir -p "$EDGE_DIR/s8e"
+cat > "$EDGE_DIR/s8e/pod.json" <<'EOF'
+{"metadata":{"name":"app-48","namespace":"default"},"spec":{"nodeName":"node-48","nodeSelector":{"cloud.google.com/compute-class":"my-ccc"}}}
+EOF
+cat > "$EDGE_DIR/s8e/computeclass.json" <<'EOF'
+{"metadata":{"name":"my-ccc"},"spec":{"priorities":[{"machineType":"n2-standard-4","spot":false},{"machineType":"n2-standard-48","spot":false}]}}
+EOF
+cat > "$EDGE_DIR/s8e/nodes.json" <<'EOF'
+{"items":[{"metadata":{"name":"node-48","labels":{"node.kubernetes.io/instance-type":"n2-standard-48","cloud.google.com/gke-spot":"false"}}}]}
+EOF
+cat > "$EDGE_DIR/s8e/visibility-logs.json" <<'EOF'
+[{"jsonPayload":{"decision":{"eventId":"e48","decideTime":"2026-12-01T00:00:00Z","scaleUp":{"triggeringPods":[{"name":"app-48","namespace":"default"}],"increasedMigs":[{"mig":{"nodepool":"nap-n2-standard-48-abcd","zone":"us-central1-a"},"requestedNodes":1}]}}}}]
+EOF
+S8E_JSON=$("$TRACE_SCRIPT" --mock "$EDGE_DIR/s8e" --pod app-48 --json)
+assert_eq "8e: Prefix-overlapping n2-standard-48 infers winner '1' (not '0')" \
+  "$(echo "$S8E_JSON" | jq -r '.priorityAnalysis.winningPriorityIdentifier')" "1"
 
 # ------------------------------------------------------------------------------
 # Test Summary

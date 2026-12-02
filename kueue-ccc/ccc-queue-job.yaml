@@ -3,6 +3,8 @@ kind: Job
 metadata:
   name: ccc-kueue-job
   namespace: default
+  labels:
+    kueue.x-k8s.io/queue-name: default
 spec:
   parallelism: 1
   completions: 1

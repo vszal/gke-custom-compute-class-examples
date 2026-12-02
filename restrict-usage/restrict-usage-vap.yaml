@@ -35,15 +35,15 @@ spec:
       resources: ["jobs", "cronjobs"]
   variables:
   - name: podSpec
-    # Pods carry spec; controllers carry spec.template.spec; CronJob nests deeper.
+    # Pods carry spec; controllers carry spec.template.spec; CronJob nests under spec.jobTemplate.
     expression: >-
-      has(object.spec.template) ?
-        (has(object.spec.template.spec) ? object.spec.template.spec :
-          object.spec.jobTemplate.spec.template.spec) :
-        object.spec
+      has(object.spec.jobTemplate) ?
+        object.spec.jobTemplate.spec.template.spec :
+        (has(object.spec.template) ? object.spec.template.spec : object.spec)
   - name: hasForbiddenNodeSelectorOrAffinity
     expression: >-
       (has(variables.podSpec.nodeSelector) &&
+       'cloud.google.com/compute-class' in variables.podSpec.nodeSelector &&
        variables.podSpec.nodeSelector['cloud.google.com/compute-class'] == 'gpu-restricted') ||
       (has(variables.podSpec.affinity) && has(variables.podSpec.affinity.nodeAffinity) &&
        has(variables.podSpec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution) &&
@@ -54,14 +54,15 @@ spec:
   - name: hasForbiddenComputeClassToleration
     expression: >-
       has(variables.podSpec.tolerations) && variables.podSpec.tolerations.exists(t,
-        t.key == 'cloud.google.com/compute-class' &&
-        (t.operator == 'Exists' || (t.operator == 'Equal' && t.value == 'gpu-restricted')) &&
-        has(t.effect) && t.effect == 'NoSchedule')
+        has(t.key) && t.key == 'cloud.google.com/compute-class' &&
+        ((has(t.operator) && t.operator == 'Exists') ||
+         ((!has(t.operator) || t.operator == '' || t.operator == 'Equal') && has(t.value) && t.value == 'gpu-restricted')) &&
+        (!has(t.effect) || t.effect == '' || t.effect == 'NoSchedule'))
   - name: hasWildcardToleration
     # operator: Exists with no key tolerates ALL taints -> would land on the restricted class.
     expression: >-
       has(variables.podSpec.tolerations) && variables.podSpec.tolerations.exists(t,
-        t.operator == 'Exists' && !(has(t.key) && t.key != ''))
+        has(t.operator) && t.operator == 'Exists' && !(has(t.key) && t.key != ''))
   validations:
   - expression: >-
       !(variables.hasForbiddenNodeSelectorOrAffinity ||

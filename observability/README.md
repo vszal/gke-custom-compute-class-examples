@@ -126,12 +126,12 @@ kubectl get computeclass observability-class -o json | jq -r '
   .status.priorityStatuses[]? as $p |
   $p.conditions[]? |
   select((.type == "ProvisioningSuspended" or .type == "ProvisioningConstrained") and .status == "True") |
-  (.lastTransitionTime | fromdateiso8601) as $start |
-  (([.message | capture("until (?<u_ts>[0-9-]+ [0-9:]+) UTC").u_ts + "Z" | sub(" "; "T") | fromdateiso8601] | first) // null) as $until |
+  (.lastTransitionTime // "" | sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch null) as $start |
+  (([.message // "" | capture("until (?<u_ts>[0-9-]+ [0-9:]+) UTC").u_ts + "Z" | sub(" "; "T") | try fromdateiso8601 catch null] | first) // null) as $until |
   if $until != null then
     (($until - $now) | if . < 0 then 0 else (. | floor) end) as $rem_s |
-    (($until - $start) | floor) as $total_s |
-    "Priority \($p.identifier) [\(.type) / \(.reason)]: applied=\($total_s / 60 | floor)m, remaining=\($rem_s / 60 | floor)m\($rem_s % 60)s (started=\(.lastTransitionTime), until=\($until | todateiso8601))"
+    (if $start != null then (($until - $start) | floor) else null end) as $total_s |
+    "Priority \($p.identifier) [\(.type) / \(.reason)]: applied=\(if $total_s != null then "\($total_s / 60 | floor)m" else "unknown" end), remaining=\($rem_s / 60 | floor)m\($rem_s % 60)s (started=\(.lastTransitionTime), until=\($until | todateiso8601))"
   else
     "Priority \($p.identifier) [\(.type) / \(.reason)]: no fixed timer — re-evaluated every 10-20s (started=\(.lastTransitionTime))"
   end
@@ -142,9 +142,9 @@ kubectl get computeclass observability-class -o json | jq -r '
 
 ## Node placement verification via annotations
 
-When GKE provisions a node pool via node auto-provisioning for a ComputeClass, it tags the node with two immutable metadata elements:
-1. Label: `cloud.google.com/compute-class: <compute-class-name>`
-2. Annotation: `ccc_priority_index: "<value>"`
+When GKE provisions a node pool via node auto-provisioning for a ComputeClass, it tags the node with two metadata elements:
+1. Label: `cloud.google.com/compute-class: <compute-class-name>` (applied at node creation)
+2. Annotation: `ccc_priority_index: "<value>"` (patched ~60s after node creation and updated if rules drift or the ComputeClass is deleted)
 
 ### Annotation values contract
 
@@ -202,8 +202,8 @@ To trace a workload from creation to node placement, follow this step-by-step wo
    The autoscaler logs a `decision.scaleUp` event to Google Cloud Logging under `log_id("container.googleapis.com/cluster-autoscaler-visibility")`.
 4. **Status update**:
    The ComputeClass controller updates `status.priorityStatuses[]`. If Priority 0 failed, it records `ProvisioningSuspended: True` or `ProvisioningConstrained: True` for identifier `"0"`.
-5. **Node registration**:
-   When the node joins the cluster, the node auto-provisioning controller sets `metadata.annotations.ccc_priority_index: "1"` (or `"0"` / `"2"`).
+5. **Node registration and annotation**:
+   When the node joins the cluster, it carries the `cloud.google.com/compute-class` label, and the controller patches `metadata.annotations.ccc_priority_index: "1"` (or `"0"` / `"2"`) roughly 60 seconds after node creation.
 6. **Workload scheduling**:
    kube-scheduler schedules the pending pod onto the newly created node.
 
@@ -270,9 +270,9 @@ To query Cloud Logging for hard stockout visibility events across the cluster:
 ```bash
 gcloud logging read '
   log_id("container.googleapis.com/cluster-autoscaler-visibility")
-  AND (jsonPayload.resultInfo.results.error.messageId="scale.up.error.out.of.resources"
+  AND (jsonPayload.resultInfo.results.errorMsg.messageId="scale.up.error.out.of.resources"
        OR jsonPayload.noDecisionStatus.noScaleUp:*)
-' --limit=20 --format="table(timestamp,jsonPayload.trigger,jsonPayload.resultInfo.results[0].error.messageId)"
+' --limit=20 --format="table(timestamp,jsonPayload.resultInfo.results[0].errorMsg.messageId,jsonPayload.noDecisionStatus.noScaleUp.reason.messageId)"
 ```
 
 ### Cloud Monitoring metrics & MQL queries (1.37+)
@@ -309,7 +309,7 @@ The `metric.labels.reason` label reports 15 official failure codes:
 
 ### Historical status inspection via Cloud Audit Logs
 
-Because `kubectl get computeclass` reflects only current live state (conditions clear automatically once `until` passes), Kubernetes Pod events expire after 60 minutes, and `container.googleapis.com/cluster-autoscaler-visibility` logs emit only `no.scale.up.in.backoff` / `mig.in.backoff` **without** priority indices or backoff expiration timestamps, use Cloud Audit Logs (`cloudaudit.googleapis.com/activity`, Admin Activity logs enabled by default) to reconstruct historical backoff durations across clusters:
+Because `kubectl get computeclass` reflects only current live state (conditions clear automatically once `until` passes), Kubernetes Pod events expire after 60 minutes, and `container.googleapis.com/cluster-autoscaler-visibility` logs emit only `no.scale.up.in.backoff` / `no.scale.up.mig.skipped` **without** priority indices or backoff expiration timestamps, use Cloud Audit Logs (`cloudaudit.googleapis.com/activity`, Admin Activity logs enabled by default) to reconstruct historical backoff durations across clusters:
 
 ```text
 # 1. Inspect historical priority suspension & resourceInfo snapshots (flushed every ~30s)
@@ -324,12 +324,12 @@ protoPayload.resourceName:"nodes/NODE_NAME"
 ```
 Expand `protoPayload.request.status` in `computeclasses.status` logs to examine historical `priorityStatuses[].conditions`, `resourceInfo` (`targetCount > currentCount` for scale-up vs. `< currentCount` for scale-down), and `scalingEventsHistory` (`provisionedNodesCount` vs. `consolidatedNodesCount`). For priorities using Dynamic Workload Scheduler (`flexStart: {enabled: true}`), where requests queue for ~3 minutes by default (or longer if `capacityCheckWaitTimeSeconds` is configured) before failing and entering backoff, compare `NodeProvisioningInProgress.lastTransitionTime` against the subsequent `ProvisioningSuspended` or `ProvisioningConstrained` `lastTransitionTime` in `computeclasses.status` entries to separate pre-backoff queue latency from post-failure cooldown time.
 
-To compute applied and remaining backoff durations per priority across an incident window in **Log Analytics**, run:
+To compute applied and remaining backoff durations per priority across an incident window in **Log Analytics** (requires upgrading the `_Required` log bucket to use Log Analytics, because Admin Activity logs route exclusively to `_Required`), run:
 
 ```sql
 SELECT
   timestamp AS log_time,
-  protoPayload.resourceName,
+  proto_payload.audit_log.resource_name,
   JSON_VALUE(priority, '$.identifier') AS priority_id,
   JSON_VALUE(cond, '$.type') AS condition_type,
   JSON_VALUE(cond, '$.reason') AS reason,
@@ -356,12 +356,12 @@ SELECT
   ) AS remaining_at_log_time_secs,
   JSON_VALUE(cond, '$.message') AS backoff_message
 FROM
-  `PROJECT_ID.global._Default._AllLogs`,
-  UNNEST(JSON_QUERY_ARRAY(protoPayload.request.status, '$.priorityStatuses')) AS priority,
+  `PROJECT_ID.global._Required._AllLogs`,
+  UNNEST(JSON_QUERY_ARRAY(proto_payload.audit_log.request, '$.status.priorityStatuses')) AS priority,
   UNNEST(JSON_QUERY_ARRAY(priority, '$.conditions')) AS cond
 WHERE
   resource.type = "k8s_cluster"
-  AND protoPayload.methodName = "com.google.cloud.v1.computeclasses.status"
+  AND proto_payload.audit_log.method_name LIKE "%com.google.cloud.v1.computeclasses.status%"
   AND JSON_VALUE(cond, '$.type') IN ("ProvisioningSuspended", "ProvisioningConstrained")
   AND JSON_VALUE(cond, '$.status') = "True"
 ORDER BY timestamp DESC;
@@ -417,7 +417,7 @@ To verify that workloads consumed paid GCE capacity reservations (`reservations.
 
 ## Use case 5: Proactive minimumCapacity verification and shortfall diagnostics
 
-When `minimumCapacity.targetNodeCount` is configured at the class level (`spec.minimumCapacity.targetNodeCount`) or per-priority level (`spec.priorities[].minimumCapacity.targetNodeCount`), Cluster Autoscaler proactively provisions baseline capacity even when **0 user pods** are pending.
+When `minimumCapacity.targetNodeCount` is configured at the class level (`spec.minimumCapacity.targetNodeCount`) or per-priority level (`spec.priorities[].minimumCapacity.targetNodeCount`, GKE `1.36.3-gke.1253000+` on explicit `machineType` rules; cannot be combined with `buffers` on the same ComputeClass), Cluster Autoscaler proactively provisions baseline capacity even when **0 user pods** are pending.
 
 Because no user pods are pending during proactive pre-warming, operators cannot rely on `kubectl get pods` or workload pod `FailedScaleUp` events when capacity falls short (for example, when a GCE reservation block has only 1 VM left or a TPU/GPU slice has a degraded host). Additionally, Cluster Autoscaler logs `no.scale.down.node.no.place.to.move.pods` on nodes holding `minimumCapacity` floors—which is expected floor protection (Working As Intended) rather than a scale-down failure.
 

@@ -16,40 +16,89 @@ LOCATION=""
 MOCK_DIR=""
 JSON_OUTPUT=false
 
+K8S_LABEL_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'
+K8S_SUBDOMAIN_RE='^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'
+
 usage() {
+  local exit_code="${1:-1}"
+  if [[ "$exit_code" -ne 0 ]]; then
+    exec >&2
+  fi
   cat <<EOF
-Usage: $(basename "$0") --ccc <name> [options]
+Usage: $(basename "$0") [--ccc] <name> [options]
 
 Options:
-  --ccc <name>          Name of the ComputeClass to audit (required)
+  --ccc <name>          Name of the ComputeClass to audit (required, or pass as positional arg)
   --context <name>      Kubernetes context to use for live kubectl queries
-  --project <id>        GCP Project ID for Cloud Logging visibility queries
+  --project <id>        Google Cloud Project ID for Cloud Logging visibility queries
   --cluster <name>      GKE Cluster name for Cloud Logging queries
-  --location <loc>      Cluster region/zone for Cloud Logging queries
-  --mock <dir>          Directory containing mock JSON/YAML files for offline testing
+  --location <loc>      Cluster region/zone for Cloud Logging queries (optional)
+  --mock <dir>          Directory containing computeclass.json, nodes.json, visibility-logs.json
   --json                Emit machine-readable JSON output for alerting pipelines
   -h, --help            Show this help message
 EOF
-  exit 1
+  exit "$exit_code"
 }
 
+require_arg() {
+  if [[ $# -lt 2 || -z "${2:-}" ]]; then
+    echo "Error: Option '$1' requires a non-empty value." >&2
+    usage 1
+  fi
+}
+
+validate_identifier() {
+  local label="$1"
+  local value="$2"
+  local pattern="$3"
+  if [[ -n "$value" && ! "$value" =~ $pattern ]]; then
+    echo "Error: Invalid ${label} '${value}'. Must match ${pattern}." >&2
+    exit 1
+  fi
+}
+
+POSITIONAL_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --ccc) CCC_NAME="$2"; shift 2 ;;
-    --context) KUBE_CONTEXT="$2"; shift 2 ;;
-    --project) PROJECT_ID="$2"; shift 2 ;;
-    --cluster) CLUSTER_NAME="$2"; shift 2 ;;
-    --location) LOCATION="$2"; shift 2 ;;
-    --mock) MOCK_DIR="$2"; shift 2 ;;
+    --ccc) require_arg "$@"; CCC_NAME="$2"; shift 2 ;;
+    --context) require_arg "$@"; KUBE_CONTEXT="$2"; shift 2 ;;
+    --project) require_arg "$@"; PROJECT_ID="$2"; shift 2 ;;
+    --cluster) require_arg "$@"; CLUSTER_NAME="$2"; shift 2 ;;
+    --location) require_arg "$@"; LOCATION="$2"; shift 2 ;;
+    --mock) require_arg "$@"; MOCK_DIR="$2"; shift 2 ;;
     --json) JSON_OUTPUT=true; shift 1 ;;
-    -h|--help) usage ;;
-    *) echo "Unknown argument: $1" >&2; usage ;;
+    -h|--help) usage 0 ;;
+    --) shift; POSITIONAL_ARGS+=("$@"); break ;;
+    -*) echo "Unknown argument: $1" >&2; usage 1 ;;
+    *) POSITIONAL_ARGS+=("$1"); shift ;;
   esac
 done
 
+if [[ ${#POSITIONAL_ARGS[@]} -gt 0 ]]; then
+  if [[ -z "$CCC_NAME" ]]; then
+    CCC_NAME="${POSITIONAL_ARGS[0]}"
+  else
+    echo "Error: Unexpected positional argument '${POSITIONAL_ARGS[0]}' (ComputeClass already specified via --ccc)." >&2
+    usage 1
+  fi
+fi
+if [[ ${#POSITIONAL_ARGS[@]} -gt 1 ]]; then
+  echo "Error: Too many positional arguments." >&2
+  usage 1
+fi
+
 if [[ -z "$CCC_NAME" ]]; then
   echo "Error: --ccc <name> is required." >&2
-  usage
+  usage 1
+fi
+
+validate_identifier "ComputeClass name" "$CCC_NAME" "$K8S_SUBDOMAIN_RE"
+validate_identifier "cluster name" "$CLUSTER_NAME" "$K8S_LABEL_RE"
+validate_identifier "location" "$LOCATION" "$K8S_LABEL_RE"
+
+if ! command -v jq &>/dev/null; then
+  echo "Error: 'jq' is required but not installed." >&2
+  exit 1
 fi
 
 KUBECTL_CMD=(kubectl)
@@ -67,8 +116,19 @@ if [[ -n "$MOCK_DIR" ]]; then
   fi
   CCC_JSON=$(cat "$MOCK_DIR/computeclass.json")
   NODES_JSON=$(cat "$MOCK_DIR/nodes.json" 2>/dev/null || echo '{"items":[]}')
-  LOGS_JSON=$(cat "$MOCK_DIR/ca-logs.json" 2>/dev/null || echo '[]')
+  if [[ -f "$MOCK_DIR/visibility-logs.json" ]]; then
+    RAW_MOCK_LOGS=$(cat "$MOCK_DIR/visibility-logs.json")
+  elif [[ -f "$MOCK_DIR/ca-logs.json" ]]; then
+    RAW_MOCK_LOGS=$(cat "$MOCK_DIR/ca-logs.json")
+  else
+    RAW_MOCK_LOGS='[]'
+  fi
+  LOGS_JSON=$(echo "$RAW_MOCK_LOGS" | jq '[ (if type == "array" then .[] else . end) | (.jsonPayload // .) ]' 2>/dev/null || echo '[]')
 else
+  if ! command -v kubectl &>/dev/null; then
+    echo "Error: 'kubectl' is required in live mode." >&2
+    exit 1
+  fi
   CCC_JSON=$("${KUBECTL_CMD[@]}" get computeclass "$CCC_NAME" -o json 2>/dev/null || echo "")
   if [[ -z "$CCC_JSON" ]]; then
     echo "Error: ComputeClass '$CCC_NAME' not found in cluster." >&2
@@ -77,8 +137,21 @@ else
   NODES_JSON=$("${KUBECTL_CMD[@]}" get nodes -l "cloud.google.com/compute-class=$CCC_NAME" -o json 2>/dev/null || echo '{"items":[]}')
 
   if [[ -n "$PROJECT_ID" && -n "$CLUSTER_NAME" ]]; then
-    FILTER="resource.type=\"k8s_cluster\" AND resource.labels.cluster_name=\"$CLUSTER_NAME\" AND log_id(\"container.googleapis.com/cluster-autoscaler-visibility\") AND (jsonPayload.decision.scaleUp.triggeringPods.controller.name=\"$CCC_NAME\" OR jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups.podGroup.samplePod.controller.name=\"$CCC_NAME\" OR jsonPayload.noDecisionStatus.noScaleDown.nodes.nodeName:*)"
-    LOGS_JSON=$(gcloud logging read "$FILTER" --project="$PROJECT_ID" --limit=30 --format=json 2>/dev/null | jq '[.[].jsonPayload]' || echo '[]')
+    if ! command -v gcloud &>/dev/null; then
+      echo "Error: 'gcloud' is required for live Cloud Logging visibility queries." >&2
+      exit 1
+    fi
+    LOCATION_FILTER=""
+    if [[ -n "$LOCATION" ]]; then
+      LOCATION_FILTER=" AND resource.labels.location=\"$LOCATION\""
+    fi
+    FILTER="resource.type=\"k8s_cluster\" AND resource.labels.cluster_name=\"$CLUSTER_NAME\"${LOCATION_FILTER} AND log_id(\"container.googleapis.com/cluster-autoscaler-visibility\") AND (jsonPayload.decision.scaleUp.triggeringPods.controller.name=\"$CCC_NAME\" OR jsonPayload.noDecisionStatus.noScaleUp.unhandledPodGroups.podGroup.samplePod.controller.name=\"$CCC_NAME\" OR jsonPayload.noDecisionStatus.noScaleDown.nodes.node.name:*)"
+    RAW_LOGS=$(gcloud logging read "$FILTER" --project="$PROJECT_ID" --limit=30 --format=json 2>/dev/null || true)
+    if [[ -n "$RAW_LOGS" ]]; then
+      LOGS_JSON=$(echo "$RAW_LOGS" | jq '[ (if type == "array" then .[] else . end) | (.jsonPayload // .) ]' 2>/dev/null || echo '[]')
+    else
+      LOGS_JSON='[]'
+    fi
   else
     LOGS_JSON='[]'
   fi
@@ -103,6 +176,7 @@ fi
 # 3. Analyze Ready Nodes, Priority Tiers, and Reservation Accounting
 # ------------------------------------------------------------------------------
 TOTAL_READY_NODES=$(echo "$NODES_JSON" | jq '[.items[]? | select(.status.conditions[]? | select(.type=="Ready" and .status=="True"))] | length')
+CCC_NODE_NAMES_JSON=$(echo "$NODES_JSON" | jq -c '[.items[]?.metadata.name // empty] | unique')
 
 # Build priority breakdown JSON array
 PRIORITY_BREAKDOWN=$(jq -n \
@@ -117,13 +191,27 @@ PRIORITY_BREAKDOWN=$(jq -n \
     ($p.machineType // $p.tpu.type // $p.machineFamily // "unspecified") as $shape |
     ($p.spot // false) as $isSpot |
     (($p.reservations.specific[0].name // $p.reservation.specific[0].name) // "none") as $resName |
-    # Match nodes by ccc_priority_index annotation OR pre-rollout live inference (machineType + spot)
+    # Match nodes by ccc_priority_index annotation OR pre-rollout live inference
     ([ $nodes.items[]? | select(.status.conditions[]? | select(.type=="Ready" and .status=="True")) |
        select(
          (.metadata.annotations["ccc_priority_index"] == ($idx | tostring)) or
-         ((.metadata.annotations["ccc_priority_index"] == null) and
-          ((.metadata.labels["node.kubernetes.io/instance-type"] == $shape) or ($p.tpu != null)) and
-          ((.metadata.labels["cloud.google.com/gke-spot"] == "true") == $isSpot))
+         (
+           (.metadata.annotations["ccc_priority_index"] == null) and
+           (
+             if ($p.machineType // "") != "" then
+               (.metadata.labels["node.kubernetes.io/instance-type"] == $p.machineType)
+             elif ($p.machineFamily // "") != "" then
+               ((.metadata.labels["cloud.google.com/machine-family"] == $p.machineFamily) or
+                ((.metadata.labels["node.kubernetes.io/instance-type"] // "") | startswith($p.machineFamily + "-")))
+             elif $p.tpu != null then
+               ((.metadata.labels["cloud.google.com/gke-tpu-accelerator"] // "") != "" and
+                (($p.tpu.type // "") == "" or (.metadata.labels["cloud.google.com/gke-tpu-accelerator"] == $p.tpu.type)))
+             else
+               false
+             end
+           ) and
+           ((.metadata.labels["cloud.google.com/gke-spot"] == "true") == $isSpot)
+         )
        )
      ] | length) as $readyCount |
     {
@@ -160,15 +248,19 @@ fi
 # ------------------------------------------------------------------------------
 PROACTIVE_SCALEUP_EVENTS=$(echo "$LOGS_JSON" | jq --arg ccc "$CCC_NAME" '
   def format_target($t):
-    if ($t | test("^min-nodes-fake-priority-pod-")) then
-      ($t | capture("^min-nodes-fake-priority-pod-.+-(?<p>[0-9]+)-(?<idx>[0-9]+)$") | "Priority \(.p) MinimumCapacity Target (Slot \(.idx))")
+    if ($t | type) != "string" then
+      "unknown"
+    elif ($t | test("^min-nodes-fake-priority-pod-")) then
+      ([$t | capture("^min-nodes-fake-priority-pod-.+-(?<p>[0-9]+)-(?<idx>[0-9]+)$") | "Priority \(.p) MinimumCapacity Target (Slot \(.idx))"] | first) // $t
     elif ($t | test("^min-nodes-fake-ccc-pod-")) then
-      ($t | capture("^min-nodes-fake-ccc-pod-.+-(?<idx>[0-9]+)$") | "Spec MinimumCapacity Target (Slot \(.idx))")
+      ([$t | capture("^min-nodes-fake-ccc-pod-.+-(?<idx>[0-9]+)$") | "Spec MinimumCapacity Target (Slot \(.idx))"] | first) // $t
+    elif ($t | test("^min-nodes-fake-[0-9]+$")) then
+      ([$t | capture("^min-nodes-fake-(?<idx>[0-9]+)$") | "MinimumCapacity Placeholder (Slot \(.idx))"] | first) // $t
     else
       $t
     end;
   [ .[]? | select(.decision.scaleUp != null) |
-    select(.decision.scaleUp.triggeringPods[]? | (.controller.name == $ccc)) |
+    select(any(.decision.scaleUp.triggeringPods[]?; .controller.name == $ccc)) |
     {
       eventId: .decision.eventId,
       decideTime: .decision.decideTime,
@@ -181,10 +273,14 @@ PROACTIVE_SCALEUP_EVENTS=$(echo "$LOGS_JSON" | jq --arg ccc "$CCC_NAME" '
 
 SHORTFALL_NO_SCALEUP_EVENTS=$(echo "$LOGS_JSON" | jq --arg ccc "$CCC_NAME" '
   def format_target($t):
-    if ($t | test("^min-nodes-fake-priority-pod-")) then
-      ($t | capture("^min-nodes-fake-priority-pod-.+-(?<p>[0-9]+)-(?<idx>[0-9]+)$") | "Priority \(.p) MinimumCapacity Target (Slot \(.idx))")
+    if ($t | type) != "string" then
+      "unknown"
+    elif ($t | test("^min-nodes-fake-priority-pod-")) then
+      ([$t | capture("^min-nodes-fake-priority-pod-.+-(?<p>[0-9]+)-(?<idx>[0-9]+)$") | "Priority \(.p) MinimumCapacity Target (Slot \(.idx))"] | first) // $t
     elif ($t | test("^min-nodes-fake-ccc-pod-")) then
-      ($t | capture("^min-nodes-fake-ccc-pod-.+-(?<idx>[0-9]+)$") | "Spec MinimumCapacity Target (Slot \(.idx))")
+      ([$t | capture("^min-nodes-fake-ccc-pod-.+-(?<idx>[0-9]+)$") | "Spec MinimumCapacity Target (Slot \(.idx))"] | first) // $t
+    elif ($t | test("^min-nodes-fake-[0-9]+$")) then
+      ([$t | capture("^min-nodes-fake-(?<idx>[0-9]+)$") | "MinimumCapacity Placeholder (Slot \(.idx))"] | first) // $t
     else
       $t
     end;
@@ -200,11 +296,25 @@ SHORTFALL_NO_SCALEUP_EVENTS=$(echo "$LOGS_JSON" | jq --arg ccc "$CCC_NAME" '
     }
   ]')
 
-FLOOR_PROTECTION_NOSCALEDOWN=$(echo "$LOGS_JSON" | jq '
+FLOOR_PROTECTION_NOSCALEDOWN=$(echo "$LOGS_JSON" | jq \
+  --arg ccc "$CCC_NAME" \
+  --arg isMock "$MOCK_DIR" \
+  --argjson cccNodes "$CCC_NODE_NAMES_JSON" '
   [ .[]? | select(.noDecisionStatus.noScaleDown != null) |
     .noDecisionStatus.noScaleDown.nodes[]? |
     select(.reason.messageId == "no.scale.down.node.no.place.to.move.pods") |
-    .nodeName
+    (.node.name // empty) as $nodeName |
+    select($nodeName != "") |
+    select(
+      if ($cccNodes | length) > 0 then
+        (($cccNodes | index($nodeName)) != null)
+      elif $isMock != "" then
+        true
+      else
+        any(.reason.parameters[]?; tostring | test("min-nodes-fake-.*" + $ccc))
+      end
+    ) |
+    $nodeName
   ] | unique')
 
 ORPHANED_DELETED_NODES=$(echo "$NODES_JSON" | jq '[.items[]? | select(.metadata.annotations["ccc_priority_index"] == "ccc_deleted") | .metadata.name]')
@@ -238,7 +348,7 @@ if [[ "$JSON_OUTPUT" == "true" ]]; then
       priorityBreakdown: $priorities,
       proactiveScaleUpEvents: $scaleUps,
       shortfallDiagnostics: $shortfalls,
-      floorProtectedNodesWAI: $floorProtectedNodes,
+      floorProtectedNodes: $floorProtectedNodes,
       orphanedDeletedNodes: $orphanedNodes
     }'
   exit 0
@@ -285,8 +395,8 @@ echo "[4] Scale-Down Floor Protection & Lifecycle Checks"
 echo "--------------------------------------------------------------------------------"
 FLOOR_COUNT=$(echo "$FLOOR_PROTECTION_NOSCALEDOWN" | jq 'length')
 if [[ "$FLOOR_COUNT" -gt 0 ]]; then
-  echo "  • [EXPECTED WAI] Nodes protected from scale-down by minimumCapacity floor:"
-  echo "$FLOOR_PROTECTION_NOSCALEDOWN" | jq -r '.[] | "      - \(.) (Log reason: no.scale.down.node.no.place.to.move.pods -> WAI floor enforcement)"'
+  echo "  • [EXPECTED] Nodes protected from scale-down by minimumCapacity floor:"
+  echo "$FLOOR_PROTECTION_NOSCALEDOWN" | jq -r '.[] | "      - \(.) (Log reason: no.scale.down.node.no.place.to.move.pods -> expected floor protection)"'
 else
   echo "  • Floor protection logs: No active scale-down rejections logged in window."
 fi
